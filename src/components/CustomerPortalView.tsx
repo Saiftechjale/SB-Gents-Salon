@@ -51,6 +51,7 @@ import {
   isSlotInPastForDate,
   normalizeTimesInText12h,
 } from '../lib/salonUiHelpers';
+import { PWAInstallButton } from './PWAInstallButton';
 
 const OFFER_THEME_CLASSES: Record<OfferAccentTheme, string> = {
   PURPLE: 'from-[#6C3BF5] via-[#8B5CF6] to-[#EC4899]',
@@ -747,6 +748,12 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
   }, [billingUpiLinks?.generic]);
 
   const displayCustomerName = matchedCustomer?.name || customerName.trim();
+  const appDisplayName = (data.settings.app_name || data.salon.name || 'Salon').trim();
+  const safeBrandLogo =
+    data.settings.app_logo_data &&
+    /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(data.settings.app_logo_data.trim())
+      ? data.settings.app_logo_data.trim()
+      : '';
 
   return (
     <div className="min-h-[100dvh] bg-[#F8F7FC] dark:bg-slate-950 flex flex-col">
@@ -756,9 +763,16 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab('HOME')}
-            className="text-lg font-extrabold tracking-tight text-[#141028] dark:text-white whitespace-nowrap shrink-0"
+            className="flex items-center gap-2.5 text-lg font-extrabold tracking-tight text-[#141028] dark:text-white whitespace-nowrap shrink-0"
           >
-            {data.salon.name}
+            {safeBrandLogo && (
+              <img
+                src={safeBrandLogo}
+                alt={appDisplayName}
+                className="w-8 h-8 rounded-lg object-cover border border-slate-200 dark:border-slate-700"
+              />
+            )}
+            <span>{data.salon.name}</span>
           </button>
 
           <nav className="flex items-center gap-6 text-sm font-semibold">
@@ -2035,6 +2049,10 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                       <span>{darkMode ? 'Light Mode' : 'Dark Mode'}</span>
                     </button>
                   </div>
+
+                  {!isCustomerApk && (
+                    <PWAInstallButton salonName={appDisplayName} logoUrl={safeBrandLogo} />
+                  )}
 
                   {!isCustomerApk && !data.settings.hide_staff_login && (
                     <button

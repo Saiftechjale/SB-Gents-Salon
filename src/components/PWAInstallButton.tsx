@@ -4,17 +4,24 @@ import { usePWAInstall } from '../lib/usePWAInstall';
 
 interface PWAInstallButtonProps {
   salonName: string;
+  logoUrl?: string;
   compact?: boolean;
 }
 
 export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   salonName,
+  logoUrl,
   compact = false,
 }) => {
   const { canInstall, isInstalled, isIOS, hasNativePrompt, promptInstall } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
 
   if (isInstalled) return null;
+
+  const safeLogo =
+    logoUrl && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(logoUrl.trim())
+      ? logoUrl.trim()
+      : '';
 
   const handleClick = async () => {
     if (hasNativePrompt) {
@@ -38,9 +45,17 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
       ) : (
         <div className="sb-card p-3.5 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[#EDE9FE] dark:bg-purple-950/60 text-[#6C3BF5] flex items-center justify-center shrink-0">
-              <Smartphone className="w-5 h-5" />
-            </div>
+            {safeLogo ? (
+              <img
+                src={safeLogo}
+                alt={salonName}
+                className="w-10 h-10 rounded-xl object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+              />
+            ) : (
+              <div className="w-10 h-10 rounded-xl bg-[#EDE9FE] dark:bg-purple-950/60 text-[#6C3BF5] flex items-center justify-center shrink-0">
+                <Smartphone className="w-5 h-5" />
+              </div>
+            )}
             <div className="min-w-0">
               <div className="text-xs font-extrabold text-[#141028] dark:text-white truncate">
                 {salonName} App Install Karein

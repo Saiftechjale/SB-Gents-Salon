@@ -36,12 +36,22 @@ export function isStaticFrontendHost(): boolean {
   if (typeof window === 'undefined') return false;
   if (detectedStaticHostFallback) return true;
   const host = window.location.hostname.toLowerCase();
-  return (
+  if (
     host.endsWith('.pages.dev') ||
     host.endsWith('.netlify.app') ||
     host.endsWith('.github.io') ||
-    host.endsWith('.workers.dev')
-  );
+    host.endsWith('.workers.dev') ||
+    host.endsWith('.vercel.app')
+  ) {
+    return true;
+  }
+  // Any custom domain (e.g. mysalon.in) served as a static frontend automatically connects to Render API
+  const isLocalOrManagedBackend =
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host.endsWith('.run.app') ||
+    host.endsWith('.onrender.com');
+  return !isLocalOrManagedBackend;
 }
 
 export function getApiBaseUrl(): string {

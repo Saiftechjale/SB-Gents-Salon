@@ -41,6 +41,10 @@ export interface SalonSettings {
   upi_merchant_name?: string;
   hide_staff_login?: boolean;
   customer_apk_url?: string;
+  app_name?: string;
+  app_short_name?: string;
+  app_logo_data?: string;
+  custom_domain?: string;
   updated_at: string;
 }
 

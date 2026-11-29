@@ -101,14 +101,26 @@ export default function App() {
   }, [darkMode]);
 
   useEffect(() => {
-    if (data?.salon.name) {
-      document.title = data.salon.name;
+    const brandName = (data?.settings.app_name || data?.salon.name || '').trim();
+    const shortName = (data?.settings.app_short_name || brandName).trim().slice(0, 12);
+    if (brandName) {
+      document.title = brandName;
       const appleTitle = document.querySelector('meta[name="apple-mobile-web-app-title"]');
-      if (appleTitle) appleTitle.setAttribute('content', data.salon.name);
+      if (appleTitle) appleTitle.setAttribute('content', shortName || brandName);
       const ogTitle = document.querySelector('meta[property="og:title"]');
-      if (ogTitle) ogTitle.setAttribute('content', data.salon.name);
+      if (ogTitle) ogTitle.setAttribute('content', brandName);
     }
-  }, [data?.salon.name]);
+    const rawLogo = (data?.settings.app_logo_data || '').trim();
+    const isSafeLogo = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(rawLogo);
+    const appleTouch = document.querySelector('link[rel="apple-touch-icon"]') as HTMLLinkElement | null;
+    if (appleTouch) {
+      appleTouch.href = isSafeLogo ? rawLogo : '/apple-touch-icon.png';
+    }
+    const favicon = document.querySelector('link[rel="icon"]') as HTMLLinkElement | null;
+    if (favicon) {
+      favicon.href = isSafeLogo ? rawLogo : '/icon.svg';
+    }
+  }, [data?.salon.name, data?.settings.app_name, data?.settings.app_short_name, data?.settings.app_logo_data]);
 
   const loadOfflineDrafts = useCallback(async () => {
     const list = await getAllOfflineDraftBills();

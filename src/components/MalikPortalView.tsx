@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   FileSpreadsheet,
+  Globe,
   Lock,
   LogOut,
   MessageCircle,
@@ -22,6 +23,7 @@ import {
   Tag,
   Trash2,
   TrendingUp,
+  Upload,
   UserCheck,
   Users,
   Wifi,
@@ -249,6 +251,12 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
   const [slotDuration, setSlotDuration] = useState(String(data.settings.slot_duration_minutes || 30));
   const [regenSlots, setRegenSlots] = useState(false);
   const [hideStaffLogin, setHideStaffLogin] = useState(Boolean(data.settings.hide_staff_login));
+  const [appName, setAppName] = useState(data.settings.app_name || data.salon.name || '');
+  const [appShortName, setAppShortName] = useState(
+    data.settings.app_short_name || (data.salon.name || 'SB Salon').slice(0, 12)
+  );
+  const [appLogoData, setAppLogoData] = useState(data.settings.app_logo_data || '');
+  const [customDomain, setCustomDomain] = useState(data.settings.custom_domain || '');
   const [customerApkUrl, setCustomerApkUrl] = useState(() => {
     const saved = (data.settings.customer_apk_url || '').trim();
     const isLocalOrigin = (url: string) =>
@@ -574,6 +582,50 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
     notify('success', 'Customer removed!');
   };
 
+  const handleLogoUploadFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!/^image\/(png|jpeg|webp)$/i.test(file.type)) {
+      notify('error', 'Sirf PNG, JPG ya WebP image logo upload karein');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const size = 512;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        const minSide = Math.min(img.width, img.height);
+        const sx = (img.width - minSide) / 2;
+        const sy = (img.height - minSide) / 2;
+        ctx.clearRect(0, 0, size, size);
+        ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
+        let dataUrl = canvas.toDataURL('image/png');
+        // If PNG exceeds 340KB (e.g. photographic image), resize to 256x256 PNG so manifest icon stays fast
+        if (dataUrl.length > 450000) {
+          const small = document.createElement('canvas');
+          small.width = 256;
+          small.height = 256;
+          const sctx = small.getContext('2d');
+          if (sctx) {
+            sctx.drawImage(canvas, 0, 0, 256, 256);
+            dataUrl = small.toDataURL('image/png');
+          }
+        }
+        setAppLogoData(dataUrl);
+        notify('success', 'Logo preview ready! Neeche "Save Salon Settings" dabakar live karein.');
+      };
+      img.onerror = () => notify('error', 'Image read nahi ho payi, doosri photo try karein');
+      if (typeof reader.result === 'string') img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanSalonPhone = salonPhone.replace(/\D/g, '').slice(-10);
@@ -598,6 +650,10 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
         closing_time: closeTime,
         slot_duration_minutes: Number(slotDuration || 30),
         hide_staff_login: hideStaffLogin,
+        app_name: appName.trim() || salonName.trim(),
+        app_short_name: (appShortName.trim() || appName.trim() || salonName.trim()).slice(0, 12),
+        app_logo_data: appLogoData,
+        custom_domain: customDomain.trim(),
         customer_apk_url: /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(customerApkUrl.trim())
           ? ''
           : customerApkUrl.trim(),
@@ -607,7 +663,7 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
     if (!(await handleApiError(res, 'Settings save nahi hui'))) return;
     setRegenSlots(false);
     await onRefresh();
-    notify('success', 'Salon settings saved!');
+    notify('success', 'Salon settings, Web App Name & Logo saved!');
   };
 
   const handleToggleCustomerLock = async () => {
@@ -2059,6 +2115,97 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
                   <span>Update Time Slots</span>
                 </label>
               </div>
+
+              {/* Dynamic Web App Install Branding (Custom Name, Logo & Domain) */}
+              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#6C3BF5]">
+                  Web App Install Name, Logo &amp; Custom Domain
+                </div>
+
+                <div className="flex items-center gap-3 p-3 rounded-2xl bg-[#F8F7FC] dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800">
+                  <img
+                    src={appLogoData || '/pwa-192x192.png'}
+                    alt="App Icon Preview"
+                    className="w-14 h-14 rounded-2xl object-cover border border-slate-200 dark:border-slate-700 shrink-0 bg-white"
+                  />
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="text-xs font-extrabold text-[#141028] dark:text-white truncate">
+                      {appName.trim() || salonName.trim() || 'SB Gents Salon'}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Customer &ldquo;Install app&rdquo; karega to yahi Logo &amp; Name dikhega
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <label className="px-3 py-1.5 rounded-xl bg-[#6C3BF5] text-white text-[11px] font-extrabold inline-flex items-center gap-1.5 cursor-pointer min-h-[34px]">
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Logo Upload</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          onChange={handleLogoUploadFile}
+                          className="hidden"
+                        />
+                      </label>
+                      {appLogoData && (
+                        <button
+                          type="button"
+                          onClick={() => setAppLogoData('')}
+                          className="px-2.5 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 text-rose-600 dark:text-rose-300 text-[11px] font-bold min-h-[34px]"
+                        >
+                          Default Logo
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-bold uppercase text-slate-400">
+                      Install App Name (Full)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={48}
+                      value={appName}
+                      onChange={(e) => setAppName(e.target.value)}
+                      placeholder="e.g. Royal Gents Salon"
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F8F7FC] dark:bg-slate-950 px-3 py-2.5 text-xs font-bold"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-bold uppercase text-slate-400">
+                      Phone Icon Short Name (Max 12)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={12}
+                      value={appShortName}
+                      onChange={(e) => setAppShortName(e.target.value.slice(0, 12))}
+                      placeholder="e.g. Royal Salon"
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F8F7FC] dark:bg-slate-950 px-3 py-2.5 text-xs font-bold"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold uppercase text-slate-400 flex items-center gap-1">
+                    <Globe className="w-3 h-3 text-[#6C3BF5]" />
+                    <span>Custom Website Domain (Optional — Cloudflare ke liye)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={customDomain}
+                    onChange={(e) => setCustomDomain(e.target.value)}
+                    placeholder="e.g. sbgentssalon.in"
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F8F7FC] dark:bg-slate-950 px-3 py-2.5 text-xs font-bold"
+                  />
+                  <p className="text-[10px] text-slate-500">
+                    Apna domain yahan save karte hi Render backend us custom domain ke liye auto-connect ho jayega.
+                  </p>
+                </div>
+              </div>
+
               <button
                 type="submit"
                 className="w-full py-3 rounded-xl bg-[#6C3BF5] text-white text-xs font-extrabold"

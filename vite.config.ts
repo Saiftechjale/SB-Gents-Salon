@@ -12,13 +12,13 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
+        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'SB Salon Manager',
+          name: 'SB Gents Salon',
           short_name: 'SB Salon',
           description: 'Complete Gents Salon Management System with Live Queue, Split Billing, Udhar Ledger, and Offline Sync.',
-          theme_color: '#0F172A',
+          theme_color: '#6C3BF5',
           background_color: '#0F172A',
           display: 'standalone',
           start_url: '/',
@@ -42,19 +42,25 @@ export default defineConfig(() => {
               type: 'image/png',
               purpose: 'maskable',
             },
-            {
-              src: '/icon.svg',
-              sizes: 'any',
-              type: 'image/svg+xml',
-              purpose: 'any',
-            },
           ],
         },
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/manifest\.webmanifest$/, /^\/app-icon\.png$/],
           runtimeCaching: [
+            {
+              urlPattern: /\/(manifest\.webmanifest|app-icon\.png)(\?.*)?$/i,
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'dynamic-branding-cache',
+                networkTimeoutSeconds: 4,
+                expiration: {
+                  maxEntries: 6,
+                  maxAgeSeconds: 60 * 60,
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
@@ -86,7 +92,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: false,
+          enabled: true,
           type: 'module',
         },
       }),

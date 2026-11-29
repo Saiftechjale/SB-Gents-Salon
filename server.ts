@@ -208,6 +208,10 @@ function createInitialDatabase(): DatabaseStore {
     upi_merchant_name: 'SB Gents Salon',
     hide_staff_login: false,
     customer_apk_url: '',
+    app_name: '',
+    app_short_name: '',
+    app_logo_data: '',
+    custom_domain: '',
     updated_at: now,
   };
 
@@ -441,6 +445,10 @@ if (db.settings.upi_id === undefined) db.settings.upi_id = '';
 if (!db.settings.upi_merchant_name) db.settings.upi_merchant_name = db.salon.name || 'SB Gents Salon';
 if (db.settings.hide_staff_login === undefined) db.settings.hide_staff_login = false;
 if (db.settings.customer_apk_url === undefined) db.settings.customer_apk_url = '';
+if (db.settings.app_name === undefined) db.settings.app_name = '';
+if (db.settings.app_short_name === undefined) db.settings.app_short_name = '';
+if (db.settings.app_logo_data === undefined) db.settings.app_logo_data = '';
+if (db.settings.custom_domain === undefined) db.settings.custom_domain = '';
 if (!Array.isArray(db.receptionAccounts)) db.receptionAccounts = [];
 if (!Array.isArray(db.offers)) {
   db.offers = createDefaultOffers(db.salon.id, new Date().toISOString());
@@ -508,6 +516,10 @@ const OPTIONAL_SCHEMA_COLUMNS = [
   'gross_bill',
   'hide_staff_login',
   'customer_apk_url',
+  'app_name',
+  'app_short_name',
+  'app_logo_data',
+  'custom_domain',
 ];
 
 function stripOptionalColumns(row: Record<string, unknown>): Record<string, unknown> {
@@ -535,12 +547,18 @@ async function syncTableRowToSupabase(table: string, row: Record<string, unknown
 
 async function syncAuthStateToSupabase(): Promise<void> {
   if (!supabaseAdmin) return;
+  const brandingSnapshot = {
+    app_name: db.settings.app_name || '',
+    app_short_name: db.settings.app_short_name || '',
+    app_logo_data: db.settings.app_logo_data || '',
+    custom_domain: db.settings.custom_domain || '',
+  };
   try {
     const { error } = await supabaseAdmin.from('salon_auth_state').upsert(
       {
         salon_id: db.salon.id,
         reception_accounts: db.receptionAccounts,
-        security_pins: db.securityPins,
+        security_pins: { ...db.securityPins, __branding: brandingSnapshot },
         offers: db.offers,
         updated_at: new Date().toISOString(),
       },
@@ -551,7 +569,7 @@ async function syncAuthStateToSupabase(): Promise<void> {
         {
           salon_id: db.salon.id,
           reception_accounts: db.receptionAccounts,
-          security_pins: { ...db.securityPins, __offers: db.offers },
+          security_pins: { ...db.securityPins, __offers: db.offers, __branding: brandingSnapshot },
           updated_at: new Date().toISOString(),
         },
         { onConflict: 'salon_id' }
@@ -878,7 +896,15 @@ async function hydrateOrSeedSupabaseOnStartup(): Promise<void> {
       if (!authRes.error && authRes.data && authRes.data[0]) {
         const row = authRes.data[0] as {
           reception_accounts?: ReceptionAccount[];
-          security_pins?: SecurityPinsStore & { __offers?: SalonOffer[] };
+          security_pins?: SecurityPinsStore & {
+            __offers?: SalonOffer[];
+            __branding?: {
+              app_name?: string;
+              app_short_name?: string;
+              app_logo_data?: string;
+              custom_domain?: string;
+            };
+          };
           offers?: SalonOffer[];
         };
         if (Array.isArray(row.reception_accounts)) {
@@ -889,9 +915,17 @@ async function hydrateOrSeedSupabaseOnStartup(): Promise<void> {
         } else if (Array.isArray(row.security_pins?.__offers)) {
           db.offers = row.security_pins.__offers;
         }
+        if (row.security_pins?.__branding) {
+          const br = row.security_pins.__branding;
+          if (!db.settings.app_name && typeof br.app_name === 'string') db.settings.app_name = br.app_name;
+          if (!db.settings.app_short_name && typeof br.app_short_name === 'string') db.settings.app_short_name = br.app_short_name;
+          if (!db.settings.app_logo_data && typeof br.app_logo_data === 'string') db.settings.app_logo_data = br.app_logo_data;
+          if (!db.settings.custom_domain && typeof br.custom_domain === 'string') db.settings.custom_domain = br.custom_domain;
+        }
         if (row.security_pins && row.security_pins.ownerPinHash) {
           const cleanPins = { ...row.security_pins };
           delete cleanPins.__offers;
+          delete cleanPins.__branding;
           db.securityPins = {
             ...db.securityPins,
             ...cleanPins,
@@ -919,18 +953,100 @@ async function hydrateOrSeedSupabaseOnStartup(): Promise<void> {
   }
 }
 
+function normalizeCustomDomain(raw: unknown): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/.*$/, '')
+    .replace(/:\d+$/, '')
+    .replace(/\.$/, '');
+  if (!cleaned) return '';
+  if (cleaned === 'localhost' || /^\d{1,3}(\.\d{1,3}){3}$/.test(cleaned)) return '';
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+function parseSafeLogoDataUrl(raw: unknown): { mime: 'image/png' | 'image/jpeg' | 'image/webp'; buffer: Buffer } | null {
+  const str = String(raw || '').trim();
+  const match = str.match(/^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/);
+  if (!match) return null;
+  const mime = match[1] as 'image/png' | 'image/jpeg' | 'image/webp';
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.length === 0 || buffer.length > 400 * 1024) return null;
+  return { mime, buffer };
+}
+
+function getDynamicBrandingPayload() {
+  const name = (db.settings.app_name || db.salon.name || 'SB Gents Salon').trim().slice(0, 48);
+  const shortRaw = (db.settings.app_short_name || name).trim();
+  const short_name = (shortRaw.length > 12 ? shortRaw.slice(0, 12).trim() : shortRaw) || 'SB Salon';
+  const parsedLogo = parseSafeLogoDataUrl(db.settings.app_logo_data);
+  const logoVersion = parsedLogo
+    ? crypto.createHash('sha1').update(parsedLogo.buffer).digest('hex').slice(0, 10)
+    : 'default';
+  return {
+    name,
+    short_name,
+    description: `${name} — Online Slot Booking, Live Queue & Billing`,
+    theme_color: '#6C3BF5',
+    background_color: '#0F172A',
+    has_logo: Boolean(parsedLogo),
+    logo_version: logoVersion,
+  };
+}
+
+function buildDynamicWebManifest() {
+  const b = getDynamicBrandingPayload();
+  const iconHref = `/app-icon.png?v=${b.logo_version}`;
+  const icons = b.has_logo
+    ? [
+        { src: iconHref, sizes: '192x192', type: 'image/png', purpose: 'any' },
+        { src: iconHref, sizes: '512x512', type: 'image/png', purpose: 'any' },
+        { src: iconHref, sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+      ]
+    : [
+        { src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+        { src: '/pwa-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+        { src: '/pwa-maskable-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+      ];
+  return {
+    id: '/',
+    name: b.name,
+    short_name: b.short_name,
+    description: b.description,
+    theme_color: b.theme_color,
+    background_color: b.background_color,
+    display: 'standalone',
+    start_url: '/',
+    scope: '/',
+    icons,
+  };
+}
+
 function isAllowedCorsOrigin(origin: string, reqHost?: string): boolean {
   if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return true;
   if (origin === 'capacitor://localhost') return true;
   try {
     const parsed = new URL(origin);
     if (reqHost && parsed.host === reqHost) return true;
+    const host = parsed.hostname.toLowerCase();
     if (
-      parsed.hostname.endsWith('.run.app') ||
-      parsed.hostname.endsWith('.pages.dev') ||
-      parsed.hostname.endsWith('.netlify.app')
+      host.endsWith('.run.app') ||
+      host.endsWith('.pages.dev') ||
+      host.endsWith('.workers.dev') ||
+      host.endsWith('.netlify.app') ||
+      host.endsWith('.vercel.app')
     ) {
       return true;
+    }
+    const savedDomain = normalizeCustomDomain(db.settings.custom_domain);
+    if (savedDomain && parsed.protocol === 'https:') {
+      const bareSaved = savedDomain.replace(/^www\./, '');
+      const bareHost = host.replace(/^www\./, '');
+      if (bareHost === bareSaved) return true;
     }
     const extraAllowed = (process.env.ALLOWED_ORIGINS || '')
       .split(',')
@@ -968,6 +1084,44 @@ async function startServer() {
   });
   app.use(express.json({ limit: '4mb' }));
   app.use('/uploads', express.static(UPLOADS_DIR));
+
+  // Public dynamic PWA branding & icon routes (no secrets; used by Cloudflare Pages Functions & Render)
+  app.get('/api/branding', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-cache, max-age=0, must-revalidate');
+    res.json(getDynamicBrandingPayload());
+  });
+
+  const serveDynamicAppIcon = (_req: Request, res: Response) => {
+    const parsedLogo = parseSafeLogoDataUrl(db.settings.app_logo_data);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (parsedLogo) {
+      res.setHeader('Content-Type', parsedLogo.mime);
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.send(parsedLogo.buffer);
+      return;
+    }
+    const fallbackCandidates = [
+      path.resolve(process.cwd(), 'public', 'pwa-512x512.png'),
+      path.resolve(process.cwd(), 'dist', 'pwa-512x512.png'),
+    ];
+    for (const candidate of fallbackCandidates) {
+      if (fs.existsSync(candidate)) {
+        res.setHeader('Content-Type', 'image/png');
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.sendFile(candidate);
+        return;
+      }
+    }
+    res.status(404).end();
+  };
+
+  app.get('/api/branding/icon.png', serveDynamicAppIcon);
+  app.get('/app-icon.png', serveDynamicAppIcon);
+  app.get('/manifest.webmanifest', (_req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, max-age=0, must-revalidate');
+    res.json(buildDynamicWebManifest());
+  });
 
   // Lightweight health check for uptime monitors (keeps server awake with minimal bandwidth)
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -3607,6 +3761,10 @@ async function startServer() {
       upi_merchant_name,
       hide_staff_login,
       customer_apk_url,
+      app_name,
+      app_short_name,
+      app_logo_data,
+      custom_domain,
       regenerate_slots,
     } = req.body;
 
@@ -3654,6 +3812,38 @@ async function startServer() {
       }
       db.settings.customer_apk_url = cleanApkUrl;
     }
+    if (app_name !== undefined) {
+      db.settings.app_name = String(app_name).trim().slice(0, 48);
+    }
+    if (app_short_name !== undefined) {
+      db.settings.app_short_name = String(app_short_name).trim().slice(0, 12);
+    }
+    if (app_logo_data !== undefined) {
+      const rawLogo = String(app_logo_data || '').trim();
+      if (!rawLogo) {
+        db.settings.app_logo_data = '';
+      } else {
+        const parsed = parseSafeLogoDataUrl(rawLogo);
+        if (!parsed) {
+          res.status(400).json({ error: 'Valid PNG/JPG/WebP logo image upload karein (max 400KB).' });
+          return;
+        }
+        db.settings.app_logo_data = rawLogo;
+      }
+    }
+    if (custom_domain !== undefined) {
+      const rawDomain = String(custom_domain || '').trim();
+      if (!rawDomain) {
+        db.settings.custom_domain = '';
+      } else {
+        const cleanDomain = normalizeCustomDomain(rawDomain);
+        if (!cleanDomain) {
+          res.status(400).json({ error: 'Sahi custom domain daalein (jaise sbgentssalon.in).' });
+          return;
+        }
+        db.settings.custom_domain = cleanDomain;
+      }
+    }
     db.settings.updated_at = now;
 
     if (regenerate_slots) {
@@ -3668,6 +3858,7 @@ async function startServer() {
     saveDatabase();
     await syncTableRowToSupabase('salons', db.salon as unknown as Record<string, unknown>);
     await syncTableRowToSupabase('salon_settings', db.settings as unknown as Record<string, unknown>, 'salon_id');
+    await syncAuthStateToSupabase();
     if (regenerate_slots && supabaseAdmin) {
       try {
         await supabaseAdmin.from('time_slots').delete().eq('salon_id', db.salon.id);
