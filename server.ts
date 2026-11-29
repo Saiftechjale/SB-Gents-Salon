@@ -2522,8 +2522,14 @@ async function startServer() {
 
   // 5. Atomic Booking Creation (Authenticated CUSTOMER or OWNER/RECEPTION)
   app.post('/api/bookings', async (req: Request, res: Response) => {
-    const session = requireRoles(req, res, ['CUSTOMER', 'OWNER', 'RECEPTION']);
-    if (!session) return;
+    const session = verifyPortalToken(req);
+    if (session && session.role === 'STAFF') {
+      res.status(403).json({ error: 'Staff account se direct booking create nahi hoti.' });
+      return;
+    }
+    const isShopBooking = Boolean(
+      session && (session.role === 'OWNER' || session.role === 'RECEPTION')
+    );
     if (bookingLock) {
       res.status(409).json({ error: 'Another booking transaction is in progress. Please retry in a moment.' });
       return;
@@ -2577,22 +2583,21 @@ async function startServer() {
         return;
       }
 
-      // Enforce authenticated customer identity when booked by CUSTOMER session
-      const sessionPhone = session.role === 'CUSTOMER' ? normalizePhone10(session.phone) : '';
+      // Enforce authenticated customer identity if logged in; otherwise allow Express Name + Mobile booking
+      const sessionPhone = session?.role === 'CUSTOMER' ? normalizePhone10(session.phone) : '';
       const rawBodyPhone = normalizePhone10(customer_phone);
-      const normalizedPhoneCheck = session.role === 'CUSTOMER' ? sessionPhone : rawBodyPhone;
+      const normalizedPhoneCheck = session?.role === 'CUSTOMER' && sessionPhone ? sessionPhone : rawBodyPhone;
 
       const sessionCustomer =
-        session.role === 'CUSTOMER' && session.customerId
+        session?.role === 'CUSTOMER' && session.customerId
           ? db.customers.find((c) => c.id === session.customerId)
           : undefined;
       const effectiveCustomerName =
-        session.role === 'CUSTOMER' && sessionCustomer?.name
-          ? sessionCustomer.name
-          : String(customer_name || '').trim();
+        String(customer_name || '').trim() ||
+        (session?.role === 'CUSTOMER' && sessionCustomer?.name ? sessionCustomer.name : '');
 
       if (!effectiveCustomerName || effectiveCustomerName.length < 2) {
-        res.status(400).json({ error: 'Please enter a valid customer name (at least 2 characters).' });
+        res.status(400).json({ error: 'Kripya apna naam daalein (kam se kam 2 akshar).' });
         return;
       }
 
@@ -2611,11 +2616,11 @@ async function startServer() {
       }
 
       const resolvedType: BookingType =
-        session.role === 'CUSTOMER' ? 'ONLINE' : booking_type || 'ONLINE';
+        !isShopBooking ? 'ONLINE' : booking_type || 'ONLINE';
       const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
 
       // Rate limit & spam protection for ONLINE customer bookings
-      if (session.role === 'CUSTOMER') {
+      if (!isShopBooking) {
         if (!checkRateLimit(`book_ip:${clientIp}`, 8, 10 * 60 * 1000)) {
           res.status(429).json({
             error: 'Too many booking attempts from this device. Please wait a few minutes before booking again.',
@@ -2630,7 +2635,7 @@ async function startServer() {
         ).length;
         if (activeBookingsSameDayForPhone >= 3) {
           res.status(429).json({
-            error: 'Maximum 3 active bookings per mobile number per day allowed to prevent spam bookings.',
+            error: 'Ek mobile number se ek din me maximum 3 active bookings hi ho sakti hain.',
           });
           return;
         }
@@ -2811,7 +2816,7 @@ async function startServer() {
         res.status(400).json({ error: `Promo code "${cleanPromo}" valid ya active nahi hai.` });
         return;
       } else if (
-        session.role !== 'CUSTOMER' &&
+        isShopBooking &&
         manual_discount !== undefined &&
         Number(manual_discount) > 0
       ) {
@@ -2828,9 +2833,11 @@ async function startServer() {
         salon_id: db.salon.id,
         reference_code: referenceCode,
         verification_method:
-          session.role === 'CUSTOMER'
+          isShopBooking
+            ? verification_method || 'OWNER_CREATED'
+            : session?.role === 'CUSTOMER'
             ? 'OTP_VERIFIED'
-            : verification_method || 'OWNER_CREATED',
+            : 'GUEST_EXPRESS',
         customer_id: customer.id,
         customer_name: customer.name,
         customer_phone: customer.phone,
@@ -2841,7 +2848,7 @@ async function startServer() {
         booking_date,
         slot_time,
         token_number: tokenNumber,
-        status: session.role !== 'CUSTOMER' && start_immediately ? 'IN_PROGRESS' : 'WAITING',
+        status: isShopBooking && start_immediately ? 'IN_PROGRESS' : 'WAITING',
         subtotal_amount: subtotalAmount,
         discount_amount: discountAmount,
         applied_offer_id: appliedOfferId,
@@ -2907,22 +2914,34 @@ async function startServer() {
 
   // 6. Update Booking Status (WAITING -> IN_PROGRESS -> COMPLETED / CANCELLED) + Live Customer Alerts
   app.patch('/api/bookings/:id/status', async (req: Request, res: Response) => {
-    const session = requireRoles(req, res, ['OWNER', 'RECEPTION', 'STAFF', 'CUSTOMER']);
-    if (!session) return;
+    const session = verifyPortalToken(req);
     const { id } = req.params;
-    const { status } = req.body as { status: BookingStatus };
+    const { status, customer_phone } = req.body as {
+      status: BookingStatus;
+      customer_phone?: string;
+    };
     const booking = db.bookings.find((b) => b.id === id);
     if (!booking) {
       res.status(404).json({ error: 'Booking not found.' });
       return;
     }
-    if (session.role === 'STAFF' && booking.barber_id !== session.staffId) {
-      res.status(403).json({ error: 'Aap sirf apni chair ki bookings update kar sakte hain.' });
-      return;
-    }
-    if (session.role === 'CUSTOMER') {
-      if (normalizePhone10(booking.customer_phone) !== normalizePhone10(session.phone) || status !== 'CANCELLED') {
-        res.status(403).json({ error: 'Customer sirf apni booking cancel kar sakta hai.' });
+
+    if (session) {
+      if (session.role === 'STAFF' && booking.barber_id !== session.staffId) {
+        res.status(403).json({ error: 'Aap sirf apni chair ki bookings update kar sakte hain.' });
+        return;
+      }
+      if (session.role === 'CUSTOMER') {
+        if (normalizePhone10(booking.customer_phone) !== normalizePhone10(session.phone) || status !== 'CANCELLED') {
+          res.status(403).json({ error: 'Customer sirf apni booking cancel kar sakta hai.' });
+          return;
+        }
+      }
+    } else {
+      // Allow Express customer to cancel their own booking using matching mobile number + booking UUID
+      const reqPhone = normalizePhone10(customer_phone);
+      if (status !== 'CANCELLED' || !reqPhone || reqPhone !== normalizePhone10(booking.customer_phone)) {
+        res.status(401).json({ error: 'Login zaroori hai.' });
         return;
       }
     }
@@ -3055,6 +3074,13 @@ async function startServer() {
       changes.push(`नया बिल: ₹${booking.total_amount}`);
     }
     const reasonText = delay_reason ? String(delay_reason).trim() : '';
+    const shiftNum = shift_minutes !== undefined ? Number(shift_minutes) : 0;
+    const autoShiftMsg =
+      shiftNum > 0
+        ? ` — समय ${shiftNum} मिनट आगे बढ़ाया गया।`
+        : shiftNum < 0
+        ? ` — समय ${Math.abs(shiftNum)} मिनट पहले किया गया।`
+        : ' — सैलून ने आपका समय अपडेट किया है।';
 
     const customerAlert: NotificationItem = {
       id: crypto.randomUUID(),
@@ -3066,7 +3092,7 @@ async function startServer() {
           ? `समय बदला · टोकन #${booking.token_number}`
           : `बुकिंग अपडेट · टोकन #${booking.token_number}`,
       message: `${changes.join(' · ') || `बुकिंग समय: ${formatTime12h(booking.slot_time)}`}${
-        reasonText ? ` — ${reasonText}` : ' — सैलून ने आपका समय अपडेट किया है।'
+        reasonText ? ` — ${reasonText}` : autoShiftMsg
       }`,
       is_read: false,
       created_at: now,

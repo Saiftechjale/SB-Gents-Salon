@@ -70,7 +70,6 @@ export default function App() {
   const [ownerUnlocked, setOwnerUnlocked] = useState<boolean>(false);
   const [receptionUnlocked, setReceptionUnlocked] = useState<boolean>(false);
   const [staffUnlocked, setStaffUnlocked] = useState<boolean>(false);
-  const [customerUnlocked, setCustomerUnlocked] = useState<boolean>(false);
   const [loggedInStaffId, setLoggedInStaffId] = useState<string | undefined>(undefined);
 
   const [data, setData] = useState<SalonBootstrapData | null>(null);
@@ -333,7 +332,6 @@ export default function App() {
     setOwnerUnlocked(false);
     setReceptionUnlocked(false);
     setStaffUnlocked(false);
-    setCustomerUnlocked(false);
     setLoggedInStaffId(undefined);
     await fetchBootstrapData();
     if (appFlavor === 'SHOP') {
@@ -355,12 +353,8 @@ export default function App() {
         (role === 'RECEPTION' && !receptionUnlocked && !ownerUnlocked) ||
         (role === 'STAFF' && !staffUnlocked && !ownerUnlocked)));
 
-  const allowedLoginRoles: AppPortalRole[] | undefined =
-    appFlavor === 'CUSTOMER'
-      ? ['CUSTOMER']
-      : appFlavor === 'SHOP'
-      ? ['RECEPTION', 'STAFF', 'MALIK']
-      : undefined;
+  const allowedLoginRoles: AppPortalRole[] =
+    appFlavor === 'CUSTOMER' ? ['CUSTOMER'] : ['RECEPTION', 'STAFF', 'MALIK'];
 
   return (
     <div className="min-h-screen bg-[#F8F7FC] dark:bg-slate-950 text-[#141028] dark:text-slate-100">
@@ -418,25 +412,21 @@ export default function App() {
               setOwnerUnlocked(true);
               setReceptionUnlocked(false);
               setStaffUnlocked(false);
-              setCustomerUnlocked(false);
               setLoggedInStaffId(undefined);
             } else if (selectedRole === 'RECEPTION') {
               setOwnerUnlocked(false);
               setReceptionUnlocked(true);
               setStaffUnlocked(false);
-              setCustomerUnlocked(false);
               setLoggedInStaffId(undefined);
             } else if (selectedRole === 'STAFF') {
               setOwnerUnlocked(false);
               setReceptionUnlocked(false);
               setStaffUnlocked(true);
-              setCustomerUnlocked(false);
               setLoggedInStaffId(matchedStaffId);
             } else {
               setOwnerUnlocked(false);
               setReceptionUnlocked(false);
               setStaffUnlocked(false);
-              setCustomerUnlocked(Boolean(token));
               setLoggedInStaffId(undefined);
               if (enteredPhone) localStorage.setItem('sb_customer_phone', enteredPhone);
               if (displayName) {
@@ -461,14 +451,12 @@ export default function App() {
           initialPhone={loginPhone}
           initialName={customerSessionName}
           isCustomerApk={appFlavor === 'CUSTOMER'}
-          isCustomerLoggedIn={customerUnlocked}
           onRefresh={fetchBootstrapData}
           notify={notify}
           onOpenLogin={() => {
-            setRole('CUSTOMER');
+            setRole('MALIK');
             setShowLoginScreen(true);
           }}
-          onLogout={customerUnlocked ? handleLogout : undefined}
         />
       ) : role === 'RECEPTION' ? (
         <ReceptionPortalView

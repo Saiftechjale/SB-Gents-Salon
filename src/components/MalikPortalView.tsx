@@ -3,16 +3,17 @@ import QRCode from 'qrcode';
 import {
   AlertTriangle,
   Check,
+  Clock,
   Copy,
   Download,
   FileSpreadsheet,
-  KeyRound,
   Lock,
   LogOut,
   MessageCircle,
   MessageSquare,
   Pencil,
   Percent,
+  Play,
   Plus,
   QrCode,
   RefreshCw,
@@ -27,6 +28,8 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  Booking,
+  BookingStatus,
   Customer,
   OfferAccentTheme,
   OfferDiscountType,
@@ -45,20 +48,21 @@ import {
 } from '../lib/api';
 import { exportReportToExcel, exportReportToPDF } from '../lib/exportReports';
 import {
-  buildCustomerPinResetCodeText,
   buildCustomerUdharOrGreetingText,
   buildSmsUrl,
   buildWhatsAppUrl,
 } from '../lib/messagingTemplates';
 import { isWeakPin, WEAK_PIN_MSG } from '../lib/pinSecurity';
 import {
+  computeBookingQueueEta,
+  formatSlot12h,
   getAvatarColorClass,
   getLocalTodayStr,
   getSingleInitial,
 } from '../lib/salonUiHelpers';
 import type { AppPortalRole } from './LoginScreen';
 
-export type MalikTab = 'KAMAI' | 'STAFF' | 'CUSTOMERS' | 'SETTINGS';
+export type MalikTab = 'QUEUE' | 'KAMAI' | 'STAFF' | 'CUSTOMERS' | 'SETTINGS';
 
 interface MalikPortalViewProps {
   data: SalonBootstrapData;
@@ -79,9 +83,16 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
   onLogout,
   onServerUrlUpdated,
 }) => {
-  const [activeTab, setActiveTab] = useState<MalikTab>('KAMAI');
+  const [activeTab, setActiveTab] = useState<MalikTab>('QUEUE');
   const [commPeriod, setCommPeriod] = useState<'TODAY' | 'WEEK' | 'MONTH'>('TODAY');
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [customTimeMap, setCustomTimeMap] = useState<Record<string, string>>({});
   const todayStr = getLocalTodayStr();
+
+  useEffect(() => {
+    const id = setInterval(() => setNowTick(Date.now()), 30000);
+    return () => clearInterval(id);
+  }, []);
 
   // Today metrics (Screen 9)
   const todayPayments = useMemo(
@@ -226,12 +237,7 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
   const [editCustName, setEditCustName] = useState('');
   const [editCustPhone, setEditCustPhone] = useState('');
   const [editCustPref, setEditCustPref] = useState('');
-  const [resetCustPin, setResetCustPin] = useState('');
   const [confirmDeleteCustId, setConfirmDeleteCustId] = useState<string>('');
-  const [custResetCodes, setCustResetCodes] = useState<
-    Record<string, { code: string; copied?: boolean }>
-  >({});
-  const [generatingResetForId, setGeneratingResetForId] = useState<string>('');
 
   // Settings & Customization form state
   const [salonName, setSalonName] = useState(data.salon.name);
@@ -534,51 +540,7 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
     setEditCustName(c.name);
     setEditCustPhone(c.phone);
     setEditCustPref(c.haircut_preference || '');
-    setResetCustPin('');
     setConfirmDeleteCustId('');
-  };
-
-  const handleResetCustomerPin = async (customerId: string) => {
-    const cleanPin = resetCustPin.trim();
-    if (!/^\d{4,6}$/.test(cleanPin)) {
-      notify('error', 'Naya PIN 4 se 6 digits ka number daalein');
-      return;
-    }
-    if (isWeakPin(cleanPin)) {
-      notify('error', WEAK_PIN_MSG);
-      return;
-    }
-    const res = await apiFetch(`/api/customers/${customerId}/pin`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pin: cleanPin }),
-    });
-    if (!(await handleApiError(res, 'Customer PIN reset nahi hua'))) return;
-    setResetCustPin('');
-    await onRefresh();
-    notify('success', 'Customer ka naya PIN set ho gaya!');
-  };
-
-  const handleGenerateCustomerResetCode = async (customerId: string) => {
-    setGeneratingResetForId(customerId);
-    try {
-      const res = await apiFetch(`/api/customers/${customerId}/reset-code`, {
-        method: 'POST',
-      });
-      if (!(await handleApiError(res, 'Reset code generate nahi ho paya'))) return;
-      const json = await res.json();
-      if (json.resetCode) {
-        setCustResetCodes((prev) => ({
-          ...prev,
-          [customerId]: { code: String(json.resetCode), copied: false },
-        }));
-        notify('success', '15-minute ka 1-time reset code ban gaya! Customer ko bhejein.');
-      }
-    } catch (e) {
-      notify('error', String(e));
-    } finally {
-      setGeneratingResetForId('');
-    }
   };
 
   const handleSaveCustomerEdit = async (e: React.FormEvent) => {
@@ -856,6 +818,47 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
     notify('success', 'Offer removed!');
   };
 
+  const handleBookingStatus = async (bookingId: string, status: BookingStatus) => {
+    const res = await apiFetch(`/api/bookings/${bookingId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status }),
+    });
+    if (!(await handleApiError(res, 'Status update nahi hua'))) return;
+    await onRefresh();
+    notify(
+      'success',
+      status === 'IN_PROGRESS'
+        ? 'Customer chair par shuru!'
+        : status === 'COMPLETED'
+        ? 'Kaam poora hua ✓'
+        : 'Booking cancel ki gayi'
+    );
+  };
+
+  const handleAdjustBookingTime = async (
+    booking: Booking,
+    opts: { shiftMinutes?: number; slotTime?: string }
+  ) => {
+    const payload = opts.slotTime
+      ? { slot_time: opts.slotTime }
+      : { shift_minutes: opts.shiftMinutes || 0 };
+    const res = await apiFetch(`/api/bookings/${booking.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!(await handleApiError(res, 'Time update nahi ho paya'))) return;
+    await onRefresh();
+    if (opts.slotTime) {
+      notify('success', `${booking.customer_name} ka time ${formatSlot12h(opts.slotTime)} set ho gaya`);
+    } else if ((opts.shiftMinutes || 0) > 0) {
+      notify('success', `${booking.customer_name} ka time +${opts.shiftMinutes}m badhaya gaya`);
+    } else {
+      notify('success', `${booking.customer_name} ka time ${opts.shiftMinutes}m kam kiya gaya`);
+    }
+  };
+
   const commissionText =
     `${data.salon.name} — Staff Commission (${commPeriod}):\n` +
     staffCommissions.rows
@@ -904,6 +907,7 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
           <nav className="hidden md:flex items-center gap-1 bg-white dark:bg-slate-900 p-1 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-sm">
             {(
               [
+                { id: 'QUEUE', label: 'Queue' },
                 { id: 'KAMAI', label: 'Kamai' },
                 { id: 'STAFF', label: 'Staff' },
                 { id: 'CUSTOMERS', label: 'Customers' },
@@ -962,6 +966,187 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
             </button>
           </div>
         )}
+
+        {/* LIVE QUEUE & TIMING CONTROL FOR MALIK */}
+        {activeTab === 'QUEUE' && (() => {
+          const activeStaffCount = data.staff.filter((s) => s.is_active).length;
+          const orderedToday = [...todayBookings].sort(
+            (a, b) =>
+              (a.slot_time || '').localeCompare(b.slot_time || '') ||
+              a.token_number - b.token_number
+          );
+          const waitingList = orderedToday.filter((b) => b.status === 'WAITING');
+          const runningList = orderedToday.filter((b) => b.status === 'IN_PROGRESS');
+          const doneList = orderedToday.filter((b) => b.status === 'COMPLETED');
+
+          return (
+            <div className="space-y-4 max-w-2xl mx-auto">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[#141028] dark:text-white">
+                    Live Queue &amp; Time
+                  </h1>
+                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                    Kiska number kab aayega dekhein aur time ghatayein ya badhayein
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSwitchRole('RECEPTION')}
+                  className="px-3.5 py-2 rounded-xl bg-[#6C3BF5] text-white text-xs font-extrabold whitespace-nowrap shrink-0"
+                >
+                  + Walk-in / Bill
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="sb-card p-3">
+                  <div className="text-xl font-extrabold text-[#6C3BF5] tabular-nums">
+                    {runningList.length}
+                  </div>
+                  <div className="text-[11px] font-bold text-slate-500">Chal raha</div>
+                </div>
+                <div className="sb-card p-3">
+                  <div className="text-xl font-extrabold text-amber-600 tabular-nums">
+                    {waitingList.length}
+                  </div>
+                  <div className="text-[11px] font-bold text-slate-500">Waiting</div>
+                </div>
+                <div className="sb-card p-3">
+                  <div className="text-xl font-extrabold text-emerald-600 tabular-nums">
+                    {doneList.length}
+                  </div>
+                  <div className="text-[11px] font-bold text-slate-500">Ho gaya</div>
+                </div>
+              </div>
+
+              {orderedToday.length === 0 ? (
+                <div className="sb-card p-6 text-center text-sm text-slate-500">
+                  Aaj abhi koi live booking nahi hai.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {orderedToday.map((b) => {
+                    const eta = computeBookingQueueEta(b, data.bookings, activeStaffCount, nowTick);
+                    const timeDraft = customTimeMap[b.id] ?? b.slot_time;
+                    return (
+                      <div
+                        key={b.id}
+                        className={`sb-card p-3.5 space-y-2.5 ${
+                          b.status === 'IN_PROGRESS' ? 'border-2 border-[#6C3BF5]' : ''
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-extrabold text-[#6C3BF5] tabular-nums">
+                                #{b.token_number}
+                              </span>
+                              <span className="text-sm font-extrabold text-[#141028] dark:text-white truncate">
+                                {b.customer_name}
+                              </span>
+                              <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
+                                {b.customer_phone}
+                              </span>
+                            </div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                              {b.services?.map((s) => s.service_name).join(' + ') || 'Service'} ·{' '}
+                              {b.barber_name.split(' ')[0]} · Slot {formatSlot12h(b.slot_time)}
+                            </div>
+                          </div>
+
+                          <span
+                            className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold shrink-0 tabular-nums ${
+                              b.status === 'IN_PROGRESS'
+                                ? 'bg-[#EDE9FE] text-[#6D28D9]'
+                                : b.status === 'COMPLETED'
+                                ? 'bg-emerald-100 text-emerald-700'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {b.status === 'WAITING'
+                              ? eta.waitMinutes > 0
+                                ? `~${eta.waitMinutes}m · ${eta.expectedTime12h}`
+                                : 'Number Ready'
+                              : eta.label}
+                          </span>
+                        </div>
+
+                        {b.status !== 'COMPLETED' && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                            {/* Timing decrease / increase / custom time controls */}
+                            <div className="flex items-center gap-1 flex-wrap">
+                              {[-10, -5, 5, 10].map((mins) => (
+                                <button
+                                  key={mins}
+                                  type="button"
+                                  onClick={() => handleAdjustBookingTime(b, { shiftMinutes: mins })}
+                                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold tabular-nums ${
+                                    mins < 0
+                                      ? 'bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300'
+                                      : 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300'
+                                  }`}
+                                >
+                                  {mins > 0 ? `+${mins}m` : `${mins}m`}
+                                </button>
+                              ))}
+                              <input
+                                type="time"
+                                value={timeDraft}
+                                onChange={(e) =>
+                                  setCustomTimeMap((prev) => ({ ...prev, [b.id]: e.target.value }))
+                                }
+                                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-[#F8F7FC] dark:bg-slate-950 px-2 py-1 text-[11px] font-bold tabular-nums"
+                              />
+                              {timeDraft && timeDraft !== b.slot_time && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleAdjustBookingTime(b, { slotTime: timeDraft })}
+                                  className="px-2 py-1 rounded-lg bg-[#6C3BF5] text-white text-[11px] font-extrabold"
+                                >
+                                  Set
+                                </button>
+                              )}
+                            </div>
+
+                            {/* Status actions */}
+                            <div className="flex items-center gap-1.5">
+                              {b.status === 'WAITING' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleBookingStatus(b.id, 'IN_PROGRESS')}
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#6C3BF5] text-white text-[11px] font-extrabold flex items-center gap-1"
+                                >
+                                  <Play className="w-3 h-3" />
+                                  <span>Start</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleBookingStatus(b.id, 'COMPLETED')}
+                                className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-[11px] font-extrabold flex items-center gap-1"
+                              >
+                                <Check className="w-3 h-3" />
+                                <span>Done</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleBookingStatus(b.id, 'CANCELLED')}
+                                className="px-2 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 text-rose-600 text-[11px] font-extrabold"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* SCREEN 9: ROZ KI KAMAI */}
         {activeTab === 'KAMAI' && (
@@ -1759,99 +1944,6 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
                               <span>Save Customer</span>
                             </button>
                           </form>
-
-                          <div className="flex gap-2 pt-1">
-                            <input
-                              type="password"
-                              inputMode="numeric"
-                              maxLength={6}
-                              value={resetCustPin}
-                              onChange={(e) => setResetCustPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                              placeholder="Seedha naya PIN set karein (4-6 digits)"
-                              className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F8F7FC] dark:bg-slate-950 px-3 py-2 text-xs font-bold tabular-nums"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => handleResetCustomerPin(c.id)}
-                              className="px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950 text-xs font-extrabold flex items-center gap-1 whitespace-nowrap min-h-[42px]"
-                            >
-                              <KeyRound className="w-3.5 h-3.5" />
-                              <span>Set PIN</span>
-                            </button>
-                          </div>
-
-                          {/* 1-Time 6-Digit Customer Self-Reset Code */}
-                          <div className="rounded-xl bg-[#F8F7FC] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-2.5 space-y-2">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
-                                Customer khud naya PIN banaye (15 min 1-time code):
-                              </span>
-                              <button
-                                type="button"
-                                disabled={generatingResetForId === c.id}
-                                onClick={() => handleGenerateCustomerResetCode(c.id)}
-                                className="px-2.5 py-1.5 rounded-lg bg-[#6C3BF5] text-white text-[11px] font-extrabold whitespace-nowrap min-h-[36px]"
-                              >
-                                {generatingResetForId === c.id ? 'Ban raha...' : 'Reset Code Banayein'}
-                              </button>
-                            </div>
-
-                            {custResetCodes[c.id]?.code && (() => {
-                              const resetEntry = custResetCodes[c.id];
-                              const shareMsg = buildCustomerPinResetCodeText({
-                                salonName: data.salon.name,
-                                customerName: c.name,
-                                resetCode: resetEntry.code,
-                              });
-                              return (
-                                <div className="pt-1 border-t border-slate-200 dark:border-slate-800 space-y-2">
-                                  <div className="flex items-center justify-between gap-2">
-                                    <div>
-                                      <div className="text-[10px] font-bold uppercase text-slate-400">
-                                        1-Time Reset Code
-                                      </div>
-                                      <div className="text-lg font-extrabold tracking-widest text-[#6C3BF5] tabular-nums">
-                                        {resetEntry.code}
-                                      </div>
-                                    </div>
-                                    <div className="flex items-center gap-1.5">
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          navigator.clipboard?.writeText(resetEntry.code);
-                                          setCustResetCodes((prev) => ({
-                                            ...prev,
-                                            [c.id]: { ...resetEntry, copied: true },
-                                          }));
-                                          notify('success', 'Reset code copy ho gaya!');
-                                        }}
-                                        className="px-2.5 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 text-[11px] font-bold flex items-center gap-1"
-                                      >
-                                        <Copy className="w-3 h-3" />
-                                        <span>{resetEntry.copied ? 'Copied' : 'Copy'}</span>
-                                      </button>
-                                      <a
-                                        href={buildWhatsAppUrl(c.phone, shareMsg)}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-[11px] font-bold flex items-center gap-1"
-                                      >
-                                        <MessageCircle className="w-3 h-3" />
-                                        <span>WA</span>
-                                      </a>
-                                      <a
-                                        href={buildSmsUrl(c.phone, shareMsg)}
-                                        className="px-2.5 py-1.5 rounded-lg bg-sky-600 text-white text-[11px] font-bold flex items-center gap-1"
-                                      >
-                                        <MessageSquare className="w-3 h-3" />
-                                        <span>SMS</span>
-                                      </a>
-                                    </div>
-                                  </div>
-                                </div>
-                              );
-                            })()}
-                          </div>
                         </div>
                       )}
                     </div>
@@ -2609,10 +2701,11 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
         )}
       </main>
 
-      {/* Fixed Bottom 4-Tab Bar (PDF Screens 9, 10) */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200/80 dark:border-slate-800 grid grid-cols-4 h-16 pb-[env(safe-area-inset-bottom)]">
+      {/* Fixed Bottom 5-Tab Bar */}
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200/80 dark:border-slate-800 grid grid-cols-5 h-16 pb-[env(safe-area-inset-bottom)]">
         {(
           [
+            { id: 'QUEUE', label: 'Queue', icon: Clock },
             { id: 'KAMAI', label: 'Kamai', icon: TrendingUp },
             { id: 'STAFF', label: 'Staff', icon: UserCheck },
             { id: 'CUSTOMERS', label: 'Customers', icon: Users },

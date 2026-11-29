@@ -33,6 +33,7 @@ import {
 } from '../lib/messagingTemplates';
 import { buildUpiDeepLinks, isValidUpiId } from '../lib/upiIntent';
 import {
+  computeBookingQueueEta,
   formatShortDate,
   formatShortTime,
   formatSlot12h,
@@ -70,7 +71,14 @@ export const ReceptionPortalView: React.FC<ReceptionPortalViewProps> = ({
   onLogout,
 }) => {
   const [activeTab, setActiveTab] = useState<ReceptionTab>('AAJ');
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [modalTimeDraft, setModalTimeDraft] = useState<string>('');
   const todayStr = getLocalTodayStr();
+
+  useEffect(() => {
+    const id = setInterval(() => setNowTick(Date.now()), 30000);
+    return () => clearInterval(id);
+  }, []);
 
   const activeStaff = useMemo(
     () => data.staff.filter((s) => s.is_active),
@@ -306,6 +314,39 @@ export const ReceptionPortalView: React.FC<ReceptionPortalViewProps> = ({
       await onRefresh();
       setSelectedBookingModal(null);
       notify('success', status === 'IN_PROGRESS' ? 'ग्राहक शुरू किया गया' : 'Status updated');
+    } catch (e) {
+      notify('error', String(e));
+    }
+  };
+
+  const handleAdjustBookingTime = async (
+    booking: Booking,
+    opts: { shiftMinutes?: number; slotTime?: string }
+  ) => {
+    try {
+      const res = await apiFetch(`/api/bookings/${booking.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          opts.slotTime ? { slot_time: opts.slotTime } : { shift_minutes: opts.shiftMinutes || 0 }
+        ),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify('error', json.error || 'Time update nahi hua');
+        return;
+      }
+      if (json.booking) {
+        setSelectedBookingModal(json.booking as Booking);
+        setModalTimeDraft((json.booking as Booking).slot_time);
+      }
+      await onRefresh();
+      notify(
+        'success',
+        opts.slotTime
+          ? `Time ${formatSlot12h(opts.slotTime)} set ho gaya`
+          : `Time ${(opts.shiftMinutes || 0) > 0 ? `+${opts.shiftMinutes}` : opts.shiftMinutes}m update hua`
+      );
     } catch (e) {
       notify('error', String(e));
     }
@@ -603,18 +644,25 @@ export const ReceptionPortalView: React.FC<ReceptionPortalViewProps> = ({
                 </div>
               ) : (
                 todayBookings.map((b) => {
+                  const eta = computeBookingQueueEta(b, data.bookings, activeStaff.length, nowTick);
                   const statusChip =
                     b.status === 'COMPLETED'
                       ? { label: 'Ho gaya', cls: 'bg-emerald-100 text-emerald-700' }
                       : b.status === 'IN_PROGRESS'
                       ? { label: 'Chal raha', cls: 'bg-[#EDE9FE] text-[#6D28D9]' }
-                      : { label: 'Aane wala', cls: 'bg-amber-100 text-amber-800' };
+                      : {
+                          label: eta.waitMinutes > 0 ? `~${eta.waitMinutes}m · ${eta.expectedTime12h}` : 'Number Ready',
+                          cls: 'bg-amber-100 text-amber-800',
+                        };
 
                   return (
                     <button
                       key={b.id}
                       type="button"
-                      onClick={() => setSelectedBookingModal(b)}
+                      onClick={() => {
+                        setSelectedBookingModal(b);
+                        setModalTimeDraft(b.slot_time);
+                      }}
                       className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
                     >
                       <div className="flex items-center gap-3.5 min-w-0">
@@ -635,7 +683,7 @@ export const ReceptionPortalView: React.FC<ReceptionPortalViewProps> = ({
                         </div>
                       </div>
                       <span
-                        className={`px-3 py-1 rounded-full text-[11px] font-bold shrink-0 ${statusChip.cls}`}
+                        className={`px-3 py-1 rounded-full text-[11px] font-bold shrink-0 tabular-nums ${statusChip.cls}`}
                       >
                         {statusChip.label}
                       </span>
@@ -1285,6 +1333,49 @@ export const ReceptionPortalView: React.FC<ReceptionPortalViewProps> = ({
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {selectedBookingModal.status !== 'COMPLETED' && (
+              <div className="rounded-2xl bg-[#F8F7FC] dark:bg-slate-950 p-3 space-y-2">
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+                  Time Ghatayein / Badhayein
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[-10, -5, 5, 10, 15].map((mins) => (
+                    <button
+                      key={mins}
+                      type="button"
+                      onClick={() =>
+                        handleAdjustBookingTime(selectedBookingModal, { shiftMinutes: mins })
+                      }
+                      className={`px-2.5 py-1.5 rounded-xl text-xs font-extrabold tabular-nums ${
+                        mins < 0
+                          ? 'bg-sky-100 text-sky-700'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {mins > 0 ? `+${mins}m` : `${mins}m`}
+                    </button>
+                  ))}
+                  <input
+                    type="time"
+                    value={modalTimeDraft || selectedBookingModal.slot_time}
+                    onChange={(e) => setModalTimeDraft(e.target.value)}
+                    className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs font-bold tabular-nums"
+                  />
+                  {modalTimeDraft && modalTimeDraft !== selectedBookingModal.slot_time && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleAdjustBookingTime(selectedBookingModal, { slotTime: modalTimeDraft })
+                      }
+                      className="px-3 py-1.5 rounded-xl bg-[#6C3BF5] text-white text-xs font-extrabold"
+                    >
+                      Set
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-2.5">
               {selectedBookingModal.status === 'WAITING' && (

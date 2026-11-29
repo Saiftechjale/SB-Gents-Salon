@@ -966,7 +966,13 @@ export async function handleLocalApiRequest(path: string, init?: RequestInit): P
     const booking = state.bookings.find((b) => b.id === id);
     if (!booking) return jsonResponse({ error: 'Booking not found' }, 404);
 
-    if (body.slot_time) booking.slot_time = body.slot_time;
+    if (body.shift_minutes !== undefined && Number(body.shift_minutes) !== 0) {
+      const [h, m] = (booking.slot_time || '09:00').split(':').map(Number);
+      const total = Math.max(0, Math.min(23 * 60 + 55, (h || 0) * 60 + (m || 0) + Number(body.shift_minutes)));
+      booking.slot_time = `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+    } else if (body.slot_time) {
+      booking.slot_time = body.slot_time;
+    }
     if (body.booking_date) booking.booking_date = body.booking_date;
     if (body.barber_id) {
       const bStaff = state.staff.find((s) => s.id === body.barber_id);

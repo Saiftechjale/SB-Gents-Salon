@@ -7,14 +7,10 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  Clock,
   Home,
-  KeyRound,
   LogIn,
-  LogOut,
   MapPin,
   MessageCircle,
-  MessageSquare,
   Moon,
   QrCode,
   Receipt,
@@ -36,14 +32,14 @@ import { playAlertChime, requestNotificationPermission, sendNativeNotification }
 import {
   buildCustomerBookingToSalonText,
   buildCustomerReceiptRequestText,
-  buildSmsUrl,
   buildWhatsAppUrl,
   cleanPhone10,
 } from '../lib/messagingTemplates';
-import { calculateOfferDiscount, isWeakPin, WEAK_PIN_MSG } from '../lib/pinSecurity';
+import { calculateOfferDiscount } from '../lib/pinSecurity';
 import { buildUpiDeepLinks } from '../lib/upiIntent';
 import {
   cleanDisplayName,
+  computeBookingQueueEta,
   formatServiceCombo,
   formatShortDate,
   formatSlot12h,
@@ -74,11 +70,9 @@ interface CustomerPortalViewProps {
   initialPhone?: string;
   initialName?: string;
   isCustomerApk?: boolean;
-  isCustomerLoggedIn?: boolean;
   onRefresh: () => Promise<void>;
   notify: (type: 'success' | 'error', message: string) => void;
   onOpenLogin: () => void;
-  onLogout?: () => void;
 }
 
 export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
@@ -90,11 +84,9 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
   initialPhone,
   initialName,
   isCustomerApk = false,
-  isCustomerLoggedIn = false,
   onRefresh,
   notify,
   onOpenLogin,
-  onLogout,
 }) => {
   const [activeTab, setActiveTab] = useState<CustomerTab>('HOME');
 
@@ -160,11 +152,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
   const [showQueueSearch, setShowQueueSearch] = useState<boolean>(false);
   const [billingMode, setBillingMode] = useState<'CASH' | 'UPI'>('UPI');
   const [billingQrUrl, setBillingQrUrl] = useState<string>('');
-
-  // Customer PIN Change form state in Profile
-  const [curPin, setCurPin] = useState<string>('');
-  const [newCustPin, setNewCustPin] = useState<string>('');
-  const [changingPin, setChangingPin] = useState<boolean>(false);
+  const [cancellingBooking, setCancellingBooking] = useState<boolean>(false);
 
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
@@ -391,7 +379,11 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
     () =>
       data.bookings
         .filter((b) => b.booking_date === queueDate && b.status !== 'CANCELLED')
-        .sort((a, b) => a.token_number - b.token_number),
+        .sort(
+          (a, b) =>
+            (a.slot_time || '').localeCompare(b.slot_time || '') ||
+            a.token_number - b.token_number
+        ),
     [data.bookings, queueDate]
   );
 
@@ -408,59 +400,40 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
     });
   }, [activeBarbers, dayQueue]);
 
+  const myQueueEta = useMemo(() => {
+    if (!myTrackedBooking) return null;
+    return computeBookingQueueEta(myTrackedBooking, data.bookings, activeBarbers.length, nowTick);
+  }, [myTrackedBooking, data.bookings, activeBarbers.length, nowTick]);
+
   const aheadBookings = useMemo(() => {
     if (!myTrackedBooking) {
       return dayQueue.filter((b) => b.status === 'WAITING');
     }
     if (myTrackedBooking.status !== 'WAITING') return [];
-    return dayQueue.filter(
-      (b) =>
-        b.status === 'WAITING' &&
-        b.token_number < myTrackedBooking.token_number
-    );
+    const myKey = `${myTrackedBooking.slot_time || '00:00'}-${String(myTrackedBooking.token_number).padStart(4, '0')}`;
+    return dayQueue.filter((b) => {
+      if (b.status !== 'WAITING' || b.id === myTrackedBooking.id) return false;
+      const bKey = `${b.slot_time || '00:00'}-${String(b.token_number).padStart(4, '0')}`;
+      return bKey < myKey;
+    });
   }, [dayQueue, myTrackedBooking]);
 
   const estWaitMins = useMemo(() => {
-    if (!myTrackedBooking) {
-      return aheadBookings.length === 0
-        ? 0
-        : Math.round((aheadBookings.length * 15) / Math.max(1, activeBarbers.length));
-    }
-    if (myTrackedBooking.status === 'IN_PROGRESS' || myTrackedBooking.status === 'COMPLETED') {
-      return 0;
-    }
-
-    const [hStr, mStr] = (myTrackedBooking.slot_time || '09:00').split(':');
-    const slotTarget = new Date(`${myTrackedBooking.booking_date}T00:00:00`);
-    slotTarget.setHours(Number(hStr) || 0, Number(mStr) || 0, 0, 0);
-    const minsUntilSlot = Math.max(0, Math.round((slotTarget.getTime() - nowTick) / 60000));
-
-    const isSameBarberQueue =
-      myTrackedBooking.booking_preference === 'SPECIFIC_STAFF' ||
-      myTrackedBooking.booking_preference === 'OWNER_PREFERRED';
-
-    const relevantAhead = isSameBarberQueue
-      ? aheadBookings.filter((b) => b.barber_id === myTrackedBooking.barber_id)
-      : aheadBookings;
-
-    const barberBusyNow = isSameBarberQueue
-      ? dayQueue.some((b) => b.barber_id === myTrackedBooking.barber_id && b.status === 'IN_PROGRESS')
-      : activeChairs.length > 0 && activeChairs.every((ch) => Boolean(ch.inProgress));
-
-    const chairDivisor = isSameBarberQueue ? 1 : Math.max(1, activeBarbers.length);
-    const queueWorkMins =
-      relevantAhead.length > 0 || barberBusyNow
-        ? Math.round(((relevantAhead.length * 15) / chairDivisor) + (barberBusyNow ? 10 : 0))
-        : 0;
-
-    return Math.max(minsUntilSlot, queueWorkMins);
-  }, [myTrackedBooking, aheadBookings, dayQueue, activeChairs, activeBarbers.length, nowTick]);
+    if (myQueueEta) return myQueueEta.waitMinutes;
+    return aheadBookings.length === 0
+      ? 0
+      : Math.round((aheadBookings.length * 15) / Math.max(1, activeBarbers.length));
+  }, [myQueueEta, aheadBookings.length, activeBarbers.length]);
 
   const visibleQueue = useMemo(() => {
     if (dayQueue.length <= 5) return dayQueue;
     const priority = dayQueue.filter((b) => b.status === 'IN_PROGRESS' || b.status === 'WAITING');
     const base = (priority.length > 0 ? priority : dayQueue).slice(0, 5);
-    if (myTrackedBooking && dayQueue.some((b) => b.id === myTrackedBooking.id) && !base.some((b) => b.id === myTrackedBooking.id)) {
+    if (
+      myTrackedBooking &&
+      dayQueue.some((b) => b.id === myTrackedBooking.id) &&
+      !base.some((b) => b.id === myTrackedBooking.id)
+    ) {
       return [...base.slice(0, 4), myTrackedBooking];
     }
     return base;
@@ -560,14 +533,17 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
       notify('error', 'कृपया कोई उपलब्ध टाइम चुनें');
       return;
     }
-    if (!isCustomerLoggedIn || !/^[6-9]\d{9}$/.test(cleanPhone)) {
-      notify('error', 'Slot book karne ke liye pehle apne mobile number se Login ya Naya Account banayein');
-      onOpenLogin();
+    if (cleanName.length < 2) {
+      notify('error', 'Kripya apna naam daalein (kam se kam 2 akshar)');
+      return;
+    }
+    if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
+      notify('error', 'Apna 10-digit mobile number (6-9 se shuru) daalein');
       return;
     }
 
     localStorage.setItem('sb_customer_phone', cleanPhone);
-    if (cleanName) localStorage.setItem('sb_customer_name', cleanName);
+    localStorage.setItem('sb_customer_name', cleanName);
     void requestNotificationPermission();
 
     const pref: BookingPreference =
@@ -583,7 +559,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          customer_name: cleanName || matchedCustomer?.name || 'Customer',
+          customer_name: cleanName,
           customer_phone: cleanPhone,
           preferred_barber_id: useBarberId === 'ANY' ? undefined : useBarberId,
           barber_id: useBarberId === 'ANY' ? undefined : useBarberId,
@@ -602,9 +578,6 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
       const json = await res.json();
       if (!res.ok) {
         notify('error', json.error || 'बुकिंग नहीं हो सकी');
-        if (res.status === 401) {
-          onOpenLogin();
-        }
         return;
       }
       const created = json.booking as Booking;
@@ -623,38 +596,32 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
     }
   };
 
-  const handleChangeCustomerPin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!/^\d{4,6}$/.test(curPin.trim()) || !/^\d{4,6}$/.test(newCustPin.trim())) {
-      notify('error', 'Purana aur naya 4 se 6 digit ka PIN daalein');
-      return;
-    }
-    if (isWeakPin(newCustPin.trim())) {
-      notify('error', WEAK_PIN_MSG);
-      return;
-    }
-    setChangingPin(true);
+  const handleCancelTrackedBooking = async (booking: Booking) => {
+    setCancellingBooking(true);
     try {
-      const res = await apiFetch('/api/auth/customer/pin', {
-        method: 'PUT',
+      const res = await apiFetch(`/api/bookings/${booking.id}/status`, {
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          current_pin: curPin.trim(),
-          new_pin: newCustPin.trim(),
+          status: 'CANCELLED',
+          customer_phone: booking.customer_phone,
         }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
-        notify('error', json.error || 'PIN update nahi ho paya');
+        notify('error', json.error || 'Booking cancel nahi ho payi');
         return;
       }
-      setCurPin('');
-      setNewCustPin('');
-      notify('success', 'Aapka naya Secret PIN save ho gaya!');
-    } catch (err) {
-      notify('error', String(err));
+      if (lastBookedId === booking.id) {
+        setLastBookedId('');
+        localStorage.removeItem('sb_last_booking_id');
+      }
+      await onRefresh();
+      notify('success', `Token #${booking.token_number} cancel ho gaya`);
+    } catch (e) {
+      notify('error', String(e));
     } finally {
-      setChangingPin(false);
+      setCancellingBooking(false);
     }
   };
 
@@ -820,27 +787,17 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
-            {isCustomerLoggedIn ? (
-              <button
-                type="button"
-                onClick={() => setActiveTab('PROFILE')}
-                className="px-3.5 py-2 rounded-xl bg-[#F8F7FC] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold text-[#141028] dark:text-white flex items-center gap-2 whitespace-nowrap min-h-[40px]"
-              >
-                <span>{displayCustomerName || 'Account'}</span>
-                {customerPhone && (
-                  <span className="text-slate-400 tabular-nums">••{customerPhone.slice(-4)}</span>
-                )}
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={onOpenLogin}
-                className="px-4 py-2 rounded-xl bg-[#6C3BF5] text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap min-h-[40px] hover:bg-[#5B2BE0] transition-colors"
-              >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>Login / Account</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setActiveTab('PROFILE')}
+              className="px-3.5 py-2 rounded-xl bg-[#F8F7FC] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold text-[#141028] dark:text-white flex items-center gap-2 whitespace-nowrap min-h-[40px]"
+            >
+              <User className="w-3.5 h-3.5 text-[#6C3BF5]" />
+              <span>{displayCustomerName || 'Apna Profile'}</span>
+              {customerPhone.length === 10 && (
+                <span className="text-slate-400 tabular-nums">••{customerPhone.slice(-4)}</span>
+              )}
+            </button>
           </div>
         </div>
       </header>
@@ -855,11 +812,11 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
 
           return (
             <div className="space-y-3 md:space-y-4">
-              {/* Compact Greeting + Quick Auth / Active Booking Strip */}
+              {/* Compact Greeting + Active Booking / Quick Book Chip */}
               <div className="flex items-center justify-between gap-2.5">
                 <div className="min-w-0">
                   <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-[#141028] dark:text-white leading-tight truncate">
-                    Namaste{isCustomerLoggedIn && displayCustomerName ? `, ${displayCustomerName}` : ''}
+                    Namaste{displayCustomerName ? `, ${displayCustomerName}` : ''}
                   </h1>
                   <div className="flex items-center gap-2 text-[11px] sm:text-xs font-medium text-slate-500 dark:text-slate-400 truncate">
                     <span className="inline-flex items-center gap-1 truncate">
@@ -873,22 +830,16 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                   </div>
                 </div>
 
-                {!isCustomerLoggedIn ? (
-                  <button
-                    type="button"
-                    onClick={onOpenLogin}
-                    className="md:hidden px-3 py-2 rounded-xl bg-[#6C3BF5] text-white text-xs font-extrabold flex items-center gap-1.5 shrink-0 min-h-[40px] whitespace-nowrap shadow-sm"
-                  >
-                    <LogIn className="w-3.5 h-3.5" />
-                    <span>Login</span>
-                  </button>
-                ) : myTrackedBooking ? (
+                {myTrackedBooking ? (
                   <button
                     type="button"
                     onClick={() => setActiveTab('QUEUE')}
                     className="px-3 py-2 rounded-xl bg-[#EDE9FE] dark:bg-purple-950/60 text-[#5B21B6] dark:text-purple-200 text-xs font-extrabold flex items-center gap-1.5 shrink-0 min-h-[40px] whitespace-nowrap tabular-nums"
                   >
-                    <span>Token #{myTrackedBooking.token_number}</span>
+                    <span>
+                      #{myTrackedBooking.token_number}
+                      {myQueueEta ? ` · ${myQueueEta.waitMinutes > 0 ? `~${myQueueEta.waitMinutes}m` : 'Ready'}` : ''}
+                    </span>
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 ) : (
@@ -1068,31 +1019,19 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Direct Salon Contact (Compact 2-button bar) */}
-                  <div className="grid grid-cols-2 gap-2">
-                    <a
-                      href={buildWhatsAppUrl(
-                        data.salon.phone,
-                        `Namaste ${data.salon.name}, mujhe booking ke baare me poochhna hai.`
-                      )}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="py-2.5 px-3 rounded-xl bg-emerald-600 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 min-h-[42px] whitespace-nowrap"
-                    >
-                      <MessageCircle className="w-4 h-4 shrink-0" />
-                      <span>WhatsApp</span>
-                    </a>
-                    <a
-                      href={buildSmsUrl(
-                        data.salon.phone,
-                        `Namaste ${data.salon.name}, mujhe slot booking chahiye.`
-                      )}
-                      className="py-2.5 px-3 rounded-xl bg-sky-600 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 min-h-[42px] whitespace-nowrap"
-                    >
-                      <MessageSquare className="w-4 h-4 shrink-0" />
-                      <span>SMS Karein</span>
-                    </a>
-                  </div>
+                  {/* Direct Salon WhatsApp */}
+                  <a
+                    href={buildWhatsAppUrl(
+                      data.salon.phone,
+                      `Namaste ${data.salon.name}, mujhe booking ke baare me poochhna hai.`
+                    )}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 min-h-[42px] whitespace-nowrap"
+                  >
+                    <MessageCircle className="w-4 h-4 shrink-0" />
+                    <span>Salon WhatsApp</span>
+                  </a>
                 </div>
 
                 {/* Right Column on Desktop: Services & Rate List */}
@@ -1452,8 +1391,37 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                   </div>
                 )}
 
+                {/* Express Customer Name + Mobile (No Login / PIN needed) */}
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={customerName}
+                    onChange={(e) => {
+                      setCustomerName(e.target.value);
+                      localStorage.setItem('sb_customer_name', e.target.value);
+                    }}
+                    placeholder="Aapka Naam"
+                    className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-bold text-[#141028] dark:text-white focus:outline-none focus:border-[#6C3BF5] min-h-[38px]"
+                  />
+                  <input
+                    type="tel"
+                    inputMode="numeric"
+                    maxLength={10}
+                    value={customerPhone}
+                    onChange={(e) => {
+                      const clean = e.target.value.replace(/\D/g, '').slice(0, 10);
+                      setCustomerPhone(clean);
+                      if (clean.length === 10) {
+                        localStorage.setItem('sb_customer_phone', clean);
+                      }
+                    }}
+                    placeholder="10-digit Mobile"
+                    className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-bold tabular-nums text-[#141028] dark:text-white focus:outline-none focus:border-[#6C3BF5] min-h-[38px]"
+                  />
+                </div>
+
                 {/* Summary Bar + CTA */}
-                <div className="space-y-2 pt-0.5">
+                <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-xs sm:text-sm font-bold text-slate-600 dark:text-slate-300 px-0.5">
                     <span className="truncate pr-3">
                       {selectedServices.length > 0
@@ -1475,7 +1443,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                     type="button"
                     disabled={submitting}
                     onClick={() => submitBooking()}
-                    className="w-full py-3 rounded-2xl sb-gradient text-white font-extrabold text-sm sm:text-base flex items-center justify-center gap-2 shadow-lg shadow-purple-500/25 active:scale-[0.99] transition-transform disabled:opacity-60 min-h-[46px]"
+                    className="w-full py-3 rounded-2xl sb-gradient text-white font-extrabold text-sm sm:text-base flex items-center justify-center gap-2 shadow-lg shadow-purple-500/25 active:scale-[0.99] transition-transform disabled:opacity-60 min-h-[44px]"
                   >
                     <span>{submitting ? 'Booking ho rahi hai...' : 'Slot book karo'}</span>
                     <ArrowRight className="w-4 h-4 sm:w-5 sm:h-5" />
@@ -1554,6 +1522,10 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                       {myTrackedBooking
                         ? `Token #${myTrackedBooking.token_number} · ${formatSlot12h(myTrackedBooking.slot_time)} · ${
                             cleanDisplayName(myTrackedBooking.barber_name).split(' ')[0]
+                          }${
+                            myQueueEta && myTrackedBooking.status === 'WAITING'
+                              ? ` · Approx ${myQueueEta.expectedTime12h}`
+                              : ''
                           }`
                         : 'Apna slot book karein'}
                     </div>
@@ -1654,12 +1626,12 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                   <span className="truncate">
                     {myTokenAlerts[0]?.message
                       ? normalizeTimesInText12h(myTokenAlerts[0].message)
-                      : '1 log bachega tab WhatsApp / App Alert aayega'}
+                      : 'Time badalne par ya number aane par live alert yahan dikhega'}
                   </span>
                 </div>
               </div>
 
-              {/* Right Column on Desktop: Live Queue List + Quick Send */}
+              {/* Right Column on Desktop: Live Queue List + Quick WhatsApp / Cancel */}
               <div className="lg:col-span-7 space-y-2.5">
                 <div className="sb-card overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
                   {dayQueue.length === 0 ? (
@@ -1678,14 +1650,18 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                   ) : (
                     visibleQueue.map((item, idx) => {
                       const isMine = myTrackedBooking?.id === item.id;
+                      const itemEta = computeBookingQueueEta(
+                        item,
+                        data.bookings,
+                        activeBarbers.length,
+                        nowTick
+                      );
                       const statusLabel =
-                        isMine && item.status === 'WAITING'
-                          ? 'Aapka number'
-                          : item.status === 'IN_PROGRESS'
+                        item.status === 'IN_PROGRESS'
                           ? 'Chal raha'
                           : item.status === 'COMPLETED'
                           ? 'Ho gaya'
-                          : 'Line mein';
+                          : itemEta.label;
 
                       const statusColor =
                         isMine && item.status === 'WAITING'
@@ -1694,13 +1670,13 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                           ? 'text-[#6D28D9]'
                           : item.status === 'COMPLETED'
                           ? 'text-emerald-600'
-                          : 'text-slate-500';
+                          : 'text-slate-600 dark:text-slate-300';
 
                       return (
                         <div
                           key={item.id}
                           className={`px-3.5 py-2 flex items-center justify-between gap-3 ${
-                            idx >= 4 ? 'hidden md:flex' : 'flex'
+                            idx >= 4 && !isMine ? 'hidden md:flex' : 'flex'
                           } ${
                             isMine
                               ? 'bg-[#FDF2F8] dark:bg-pink-950/25'
@@ -1717,7 +1693,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                             </span>
                             <div className="min-w-0">
                               <div className="text-xs sm:text-sm font-extrabold text-[#141028] dark:text-white truncate">
-                                {isMine ? 'Aap' : item.customer_name}
+                                {isMine ? `${item.customer_name} (Aap)` : item.customer_name}
                               </div>
                               <div className="text-[11px] font-medium text-slate-400 truncate">
                                 {cleanDisplayName(item.barber_name).split(' ')[0]} ·{' '}
@@ -1725,7 +1701,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                               </div>
                             </div>
                           </div>
-                          <span className={`text-[11px] font-extrabold shrink-0 ${statusColor}`}>
+                          <span className={`text-[11px] font-extrabold shrink-0 tabular-nums ${statusColor}`}>
                             {statusLabel}
                           </span>
                         </div>
@@ -1760,7 +1736,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                     totalAmount: Number(myTrackedBooking.total_amount || 0),
                   });
                   return (
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="flex items-center gap-2">
                       <a
                         href={buildWhatsAppUrl(
                           hasDirectStaffPhone && assignedBarber ? assignedBarber.phone : data.salon.phone,
@@ -1768,23 +1744,23 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                         )}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="py-2.5 px-3 rounded-xl bg-emerald-600 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 min-h-[42px] whitespace-nowrap"
+                        className="flex-1 py-2.5 px-3 rounded-xl bg-emerald-600 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 min-h-[42px] whitespace-nowrap"
                       >
                         <MessageCircle className="w-4 h-4 shrink-0" />
                         <span>
                           {hasDirectStaffPhone ? `${barberShort} WhatsApp` : 'Salon WhatsApp'}
                         </span>
                       </a>
-                      <a
-                        href={buildSmsUrl(
-                          hasDirectStaffPhone && assignedBarber ? assignedBarber.phone : data.salon.phone,
-                          bookingMsg
-                        )}
-                        className="py-2.5 px-3 rounded-xl bg-sky-600 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 min-h-[42px] whitespace-nowrap"
-                      >
-                        <MessageSquare className="w-4 h-4 shrink-0" />
-                        <span>{hasDirectStaffPhone ? `${barberShort} SMS` : 'Salon SMS'}</span>
-                      </a>
+                      {myTrackedBooking.status === 'WAITING' && (
+                        <button
+                          type="button"
+                          disabled={cancellingBooking}
+                          onClick={() => handleCancelTrackedBooking(myTrackedBooking)}
+                          className="px-4 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-300 text-xs font-extrabold min-h-[42px] whitespace-nowrap"
+                        >
+                          {cancellingBooking ? '...' : 'Cancel Slot'}
+                        </button>
+                      )}
                     </div>
                   );
                 })()}
@@ -1957,24 +1933,15 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                     paymentMode: billingMode,
                   });
                   return (
-                    <div className="grid grid-cols-2 gap-2">
-                      <a
-                        href={buildWhatsAppUrl(data.salon.phone, receiptReqMsg)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="py-3 rounded-2xl sb-gradient text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-md shadow-purple-500/20 min-h-[44px] whitespace-nowrap"
-                      >
-                        <MessageCircle className="w-4 h-4 shrink-0" />
-                        <span>WhatsApp Bill</span>
-                      </a>
-                      <a
-                        href={buildSmsUrl(data.salon.phone, receiptReqMsg)}
-                        className="py-3 rounded-2xl bg-sky-600 text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-md shadow-sky-500/20 min-h-[44px] whitespace-nowrap"
-                      >
-                        <MessageSquare className="w-4 h-4 shrink-0" />
-                        <span>SMS Bhejo</span>
-                      </a>
-                    </div>
+                    <a
+                      href={buildWhatsAppUrl(data.salon.phone, receiptReqMsg)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full py-3 rounded-2xl sb-gradient text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-md shadow-purple-500/20 min-h-[44px] whitespace-nowrap"
+                    >
+                      <MessageCircle className="w-4 h-4 shrink-0" />
+                      <span>WhatsApp Bill Bhejein</span>
+                    </a>
                   );
                 })()}
               </div>
@@ -1982,7 +1949,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
           </div>
         )}
 
-        {/* TAB 4: PROFILE (Zero-scroll mobile + 2-column desktop) */}
+        {/* TAB 4: PROFILE (Compact Name + Mobile Saver + Visits + Preferences) */}
         {activeTab === 'PROFILE' && (
           <div className="space-y-2.5 md:space-y-4">
             <div>
@@ -1990,66 +1957,61 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                 Profile
               </h1>
               <p className="hidden sm:block text-xs text-slate-500 dark:text-slate-400">
-                {isCustomerLoggedIn ? 'Aapka account aur pichli visits' : 'Login ya Naya Account banayein'}
+                Apna naam aur mobile save karein — har baar type nahi karna padega
               </p>
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 md:gap-5 items-start">
-              {/* Left Column: Account + App Preferences */}
+              {/* Left Column: Customer Quick Info + Preferences */}
               <div className="lg:col-span-6 space-y-2.5">
-                {!isCustomerLoggedIn ? (
-                  <div className="sb-card p-4 space-y-2.5">
-                    <div className="text-sm sm:text-base font-extrabold text-[#141028] dark:text-white">
-                      Apne mobile number se login karein
+                <div className="sb-card p-3.5 space-y-2.5">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl sb-gradient text-white font-extrabold text-base flex items-center justify-center shrink-0">
+                      {getSingleInitial(displayCustomerName || 'C')}
                     </div>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Slot book karne, live queue aur pichli visits dekhne ke liye login zaroori hai.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={onOpenLogin}
-                      className="w-full py-3 rounded-2xl sb-gradient text-white font-extrabold text-sm flex items-center justify-center gap-2 min-h-[44px]"
-                    >
-                      <LogIn className="w-4 h-4" />
-                      <span>Login / Naya Account Banayein</span>
-                    </button>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm font-extrabold text-[#141028] dark:text-white truncate">
+                        {displayCustomerName || 'Naya Customer'}
+                      </div>
+                      <div className="text-xs text-slate-500 tabular-nums">
+                        {customerPhone.length === 10
+                          ? `+91 ${customerPhone}`
+                          : 'Apna mobile number save karein'}
+                      </div>
+                    </div>
+                    {matchedCustomer && (
+                      <span className="px-2.5 py-1 rounded-lg bg-[#EDE9FE] text-[#6C3BF5] text-xs font-extrabold tabular-nums shrink-0">
+                        {matchedCustomer.total_visits} visits
+                      </span>
+                    )}
                   </div>
-                ) : (
-                  <div className="sb-card p-3.5 space-y-3">
-                    <div className="flex items-center gap-3">
-                      <div className="w-10 h-10 rounded-xl sb-gradient text-white font-extrabold text-base flex items-center justify-center shrink-0">
-                        {getSingleInitial(customerName || matchedCustomer?.name || 'C')}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="text-sm sm:text-base font-extrabold text-[#141028] dark:text-white truncate">
-                          {matchedCustomer?.name || customerName || 'Customer'}
-                        </div>
-                        <div className="text-xs text-slate-500 tabular-nums">
-                          {customerPhone ? `+91 ${customerPhone}` : 'Verified Account'}
-                        </div>
-                      </div>
-                    </div>
 
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="rounded-xl bg-[#F8F7FC] dark:bg-slate-950 p-2.5">
-                        <div className="text-[10px] font-bold text-slate-400 uppercase">
-                          Total Visits
-                        </div>
-                        <div className="text-lg font-extrabold text-[#6C3BF5] tabular-nums">
-                          {matchedCustomer?.total_visits || customerVisits.length}
-                        </div>
-                      </div>
-                      <div className="rounded-xl bg-[#F8F7FC] dark:bg-slate-950 p-2.5">
-                        <div className="text-[10px] font-bold text-slate-400 uppercase">
-                          Saved Stylist
-                        </div>
-                        <div className="text-sm font-extrabold text-[#141028] dark:text-white truncate mt-0.5">
-                          {cleanDisplayName(featuredStylist?.name).split(' ')[0] || 'Any'}
-                        </div>
-                      </div>
-                    </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={customerName}
+                      onChange={(e) => {
+                        setCustomerName(e.target.value);
+                        localStorage.setItem('sb_customer_name', e.target.value);
+                      }}
+                      placeholder="Aapka Naam"
+                      className="rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F8F7FC] dark:bg-slate-950 px-3 py-2 text-xs font-bold min-h-[40px]"
+                    />
+                    <input
+                      type="tel"
+                      inputMode="numeric"
+                      maxLength={10}
+                      value={customerPhone}
+                      onChange={(e) => {
+                        const clean = e.target.value.replace(/\D/g, '').slice(0, 10);
+                        setCustomerPhone(clean);
+                        localStorage.setItem('sb_customer_phone', clean);
+                      }}
+                      placeholder="10-digit Mobile"
+                      className="rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F8F7FC] dark:bg-slate-950 px-3 py-2 text-xs font-bold tabular-nums min-h-[40px]"
+                    />
                   </div>
-                )}
+                </div>
 
                 <div className="sb-card p-3 space-y-2">
                   <div className="grid grid-cols-2 gap-2">
@@ -2074,17 +2036,6 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                     </button>
                   </div>
 
-                  {onLogout && (
-                    <button
-                      type="button"
-                      onClick={onLogout}
-                      className="w-full py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-300 font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 min-h-[42px]"
-                    >
-                      <LogOut className="w-4 h-4" />
-                      <span>Logout Karein</span>
-                    </button>
-                  )}
-
                   {!isCustomerApk && !data.settings.hide_staff_login && (
                     <button
                       type="button"
@@ -2098,76 +2049,42 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                 </div>
               </div>
 
-              {/* Right Column: Visits + PIN Change */}
-              {isCustomerLoggedIn && (
-                <div className="lg:col-span-6 space-y-2.5">
-                  {customerVisits.length > 0 && (
-                    <div className="sb-card p-3.5 space-y-2">
-                      <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
-                        Pichli Visits
-                      </div>
-                      <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                        {customerVisits.slice(0, 3).map((v, idx) => (
-                          <div
-                            key={v.id}
-                            className={`py-2 flex items-center justify-between gap-2 text-xs ${
-                              idx >= 2 ? 'hidden md:flex' : 'flex'
-                            }`}
-                          >
-                            <div className="min-w-0">
-                              <div className="font-bold text-[#141028] dark:text-white truncate">
-                                {v.services_summary}
-                              </div>
-                              <div className="text-slate-400 truncate">
-                                {formatShortDate(v.visit_date)} · {cleanDisplayName(v.barber_name)}
-                              </div>
+              {/* Right Column: Recent Visits */}
+              <div className="lg:col-span-6 space-y-2.5">
+                {customerVisits.length > 0 ? (
+                  <div className="sb-card p-3.5 space-y-2">
+                    <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+                      Pichli Visits
+                    </div>
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {customerVisits.slice(0, 3).map((v, idx) => (
+                        <div
+                          key={v.id}
+                          className={`py-2 flex items-center justify-between gap-2 text-xs ${
+                            idx >= 2 ? 'hidden md:flex' : 'flex'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-bold text-[#141028] dark:text-white truncate">
+                              {v.services_summary}
                             </div>
-                            <span className="font-extrabold text-[#141028] dark:text-white tabular-nums shrink-0">
-                              ₹{v.total_bill}
-                            </span>
+                            <div className="text-slate-400 truncate">
+                              {formatShortDate(v.visit_date)} · {cleanDisplayName(v.barber_name)}
+                            </div>
                           </div>
-                        ))}
-                      </div>
+                          <span className="font-extrabold text-[#141028] dark:text-white tabular-nums shrink-0">
+                            ₹{v.total_bill}
+                          </span>
+                        </div>
+                      ))}
                     </div>
-                  )}
-
-                  <form onSubmit={handleChangeCustomerPin} className="sb-card p-3.5 space-y-2">
-                    <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                      <KeyRound className="w-3.5 h-3.5 text-[#6C3BF5]" />
-                      <span>Apna Secret PIN Badlein</span>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <input
-                        type="password"
-                        inputMode="numeric"
-                        maxLength={6}
-                        required
-                        value={curPin}
-                        onChange={(e) => setCurPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                        placeholder="Purana PIN"
-                        className="rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F8F7FC] dark:bg-slate-950 px-3 py-2 text-xs font-bold tabular-nums min-h-[40px]"
-                      />
-                      <input
-                        type="password"
-                        inputMode="numeric"
-                        maxLength={6}
-                        required
-                        value={newCustPin}
-                        onChange={(e) => setNewCustPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                        placeholder="Naya PIN (4-6 digits)"
-                        className="rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F8F7FC] dark:bg-slate-950 px-3 py-2 text-xs font-bold tabular-nums min-h-[40px]"
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={changingPin}
-                      className="w-full py-2.5 rounded-xl bg-[#141028] dark:bg-slate-100 text-white dark:text-slate-950 text-xs font-extrabold min-h-[42px]"
-                    >
-                      {changingPin ? 'Saving...' : 'PIN Update Karein'}
-                    </button>
-                  </form>
-                </div>
-              )}
+                  </div>
+                ) : (
+                  <div className="sb-card p-4 text-xs text-slate-500">
+                    Booking karte hi aapki visit history aur saved stylist yahan dikhenge.
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         )}

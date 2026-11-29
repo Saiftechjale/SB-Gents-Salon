@@ -1,4 +1,4 @@
-import type { ServiceItem } from '../types/salon';
+import type { Booking, ServiceItem } from '../types/salon';
 
 export function getLocalTodayStr(): string {
   return new Date().toLocaleDateString('en-CA');
@@ -120,4 +120,98 @@ export function normalizeTimesInText12h(text: string): string {
     .replace(/\b([01]?\d|2[0-3]):([0-5]\d)\s*(बजे|baje)?(?!\s*(AM|PM))/gi, (_match, hStr, mStr) => {
       return formatSlot12h(`${String(hStr).padStart(2, '0')}:${mStr}`);
     });
+}
+
+export interface BookingQueueEta {
+  aheadCount: number;
+  waitMinutes: number;
+  expectedTime12h: string;
+  label: string;
+}
+
+function getBookingSortKey(b: Booking): string {
+  return `${b.slot_time || '00:00'}-${String(b.token_number).padStart(4, '0')}`;
+}
+
+export function computeBookingQueueEta(
+  booking: Booking,
+  allBookings: Booking[],
+  activeBarberCount: number,
+  nowMs: number = Date.now()
+): BookingQueueEta {
+  if (booking.status === 'IN_PROGRESS') {
+    return {
+      aheadCount: 0,
+      waitMinutes: 0,
+      expectedTime12h: 'Abhi Chair Par',
+      label: 'Abhi chal raha',
+    };
+  }
+  if (booking.status !== 'WAITING') {
+    return {
+      aheadCount: 0,
+      waitMinutes: 0,
+      expectedTime12h: formatSlot12h(booking.slot_time),
+      label: booking.status === 'COMPLETED' ? 'Ho gaya' : 'Cancelled',
+    };
+  }
+
+  const dayActive = allBookings.filter(
+    (b) => b.booking_date === booking.booking_date && b.status !== 'CANCELLED'
+  );
+  const myKey = getBookingSortKey(booking);
+  const aheadAll = dayActive.filter(
+    (b) => b.status === 'WAITING' && b.id !== booking.id && getBookingSortKey(b) < myKey
+  );
+
+  const isSameBarber =
+    booking.booking_preference === 'SPECIFIC_STAFF' ||
+    booking.booking_preference === 'OWNER_PREFERRED';
+
+  const relevantAhead = isSameBarber
+    ? aheadAll.filter((b) => b.barber_id === booking.barber_id)
+    : aheadAll;
+
+  const barberBusyNow = isSameBarber
+    ? dayActive.some((b) => b.barber_id === booking.barber_id && b.status === 'IN_PROGRESS')
+    : dayActive.filter((b) => b.status === 'IN_PROGRESS').length >= Math.max(1, activeBarberCount);
+
+  const aheadDurationMins = relevantAhead.reduce((sum, b) => {
+    const svcMins = b.services?.reduce((s, sv) => s + Number(sv.duration_minutes || 15), 0) || 15;
+    return sum + svcMins;
+  }, 0);
+
+  const chairDivisor = isSameBarber ? 1 : Math.max(1, activeBarberCount);
+  const queueWorkMins =
+    relevantAhead.length > 0 || barberBusyNow
+      ? Math.round(aheadDurationMins / chairDivisor + (barberBusyNow ? 10 : 0))
+      : 0;
+
+  const [hStr, mStr] = (booking.slot_time || '09:00').split(':');
+  const slotTarget = new Date(`${booking.booking_date}T00:00:00`);
+  slotTarget.setHours(Number(hStr) || 0, Number(mStr) || 0, 0, 0);
+  const minsUntilSlot = Math.max(0, Math.round((slotTarget.getTime() - nowMs) / 60000));
+
+  const waitMinutes = Math.max(minsUntilSlot, queueWorkMins);
+  const expectedDate = new Date(nowMs + waitMinutes * 60000);
+  const expectedHHMM = `${String(expectedDate.getHours()).padStart(2, '0')}:${String(
+    expectedDate.getMinutes()
+  ).padStart(2, '0')}`;
+  const expectedTime12h = formatSlot12h(expectedHHMM);
+
+  let label = 'Abhi Ready';
+  if (waitMinutes > 0 && waitMinutes < 60) {
+    label = `~${waitMinutes}m · ${expectedTime12h}`;
+  } else if (waitMinutes >= 60) {
+    const hrs = Math.floor(waitMinutes / 60);
+    const rem = waitMinutes % 60;
+    label = rem > 0 ? `~${hrs}h ${rem}m · ${expectedTime12h}` : `~${hrs}h · ${expectedTime12h}`;
+  }
+
+  return {
+    aheadCount: relevantAhead.length,
+    waitMinutes,
+    expectedTime12h,
+    label,
+  };
 }
