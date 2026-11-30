@@ -822,6 +822,7 @@ async function hydrateOrSeedSupabaseOnStartup(): Promise<void> {
     if (!salonsData || salonsData.length === 0) {
       console.log('[Supabase Startup] Empty database detected — seeding initial salon data to Supabase...');
       const { warnings } = await syncAllTablesToSupabase();
+      await syncAuthStateToSupabase();
       if (warnings.length > 0) {
         console.warn('[Supabase Startup] Seed warnings:', warnings);
       } else {
@@ -937,11 +938,17 @@ async function hydrateOrSeedSupabaseOnStartup(): Promise<void> {
       // Optional table
     }
 
-    // Preserve continuity for an already-seeded existing salon whose local file was cleared
+    // Keep fresh commercial setup unlocked when still on unclaimed placeholder number,
+    // while preserving continuity for claimed existing salons whose local replica reset.
     if (!hydratedAuth && !db.securityPins.ownerPinHash) {
-      db.securityPins.ownerClaimed = true;
-      db.securityPins.ownerPinHash = hashPin('1234');
-      db.securityPins.isDefaultOwnerPin = true;
+      if (normalizePhone10(db.salon.phone) === '9876543210') {
+        db.securityPins.ownerClaimed = false;
+        db.securityPins.isDefaultOwnerPin = false;
+      } else {
+        db.securityPins.ownerClaimed = true;
+        db.securityPins.ownerPinHash = hashPin('1234');
+        db.securityPins.isDefaultOwnerPin = true;
+      }
     } else if (db.securityPins.ownerPinHash) {
       db.securityPins.ownerClaimed = true;
     }
@@ -1861,6 +1868,8 @@ async function startServer() {
     db.salon.phone = cleanPhone;
     db.salon.updated_at = now;
     db.settings.upi_merchant_name = salonName;
+    if (!db.settings.app_name) db.settings.app_name = salonName.slice(0, 48);
+    if (!db.settings.app_short_name) db.settings.app_short_name = salonName.slice(0, 12);
     db.settings.updated_at = now;
 
     const ownerStaff = db.staff.find((s) => s.is_owner);

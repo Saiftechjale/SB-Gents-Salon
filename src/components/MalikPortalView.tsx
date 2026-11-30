@@ -2632,7 +2632,7 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
                     Customer App Lock
                   </div>
                   <div className="text-[11px] text-slate-500">
-                    ON rakhne par customers ko Reception/Staff/Malik tabs nahi dikhenge
+                    ON rakhne par customers ko Staff/Malik button nahi dikhega (wapas kholne ke liye Profile avatar par 5 baar tap karein ya /?portal=malik kholein)
                   </div>
                 </div>
                 <button

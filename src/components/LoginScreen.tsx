@@ -635,7 +635,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               required
               value={phone}
               onChange={(e) => setPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
-              placeholder="98XXX XX210"
+              placeholder="9XXXXXXXXX"
               className="w-full bg-transparent text-base font-bold text-[#141028] dark:text-white focus:outline-none tabular-nums"
             />
           </div>

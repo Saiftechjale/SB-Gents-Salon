@@ -100,6 +100,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
   const [customerName, setCustomerName] = useState<string>(
     () => initialName || localStorage.getItem('sb_customer_name') || ''
   );
+  const [profileTapCount, setProfileTapCount] = useState<number>(0);
 
   useEffect(() => {
     if (initialPhone) {
@@ -1980,9 +1981,23 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
               <div className="lg:col-span-6 space-y-2.5">
                 <div className="sb-card p-3.5 space-y-2.5">
                   <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-xl sb-gradient text-white font-extrabold text-base flex items-center justify-center shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isCustomerApk) return;
+                        const next = profileTapCount + 1;
+                        if (next >= 5) {
+                          setProfileTapCount(0);
+                          onOpenLogin();
+                        } else {
+                          setProfileTapCount(next);
+                        }
+                      }}
+                      className="w-10 h-10 rounded-xl sb-gradient text-white font-extrabold text-base flex items-center justify-center shrink-0 focus:outline-none"
+                      aria-label="Profile avatar"
+                    >
                       {getSingleInitial(displayCustomerName || 'C')}
-                    </div>
+                    </button>
                     <div className="min-w-0 flex-1">
                       <div className="text-sm font-extrabold text-[#141028] dark:text-white truncate">
                         {displayCustomerName || 'Naya Customer'}
