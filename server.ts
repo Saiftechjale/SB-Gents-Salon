@@ -100,6 +100,7 @@ interface SecurityPinsStore {
   isDefaultOwnerPin?: boolean;
   ownerPinHash: string;
   ownerRecoveryHash?: string;
+  bookingSecret?: string;
   staffPinHashes: Record<string, string>;
   receptionPinHashes: Record<string, string>;
   customerPinHashes: Record<string, string>;
@@ -155,6 +156,24 @@ function getTodayDateString(): string {
   const mm = String(now.getMonth() + 1).padStart(2, '0');
   const dd = String(now.getDate()).padStart(2, '0');
   return `${yyyy}-${mm}-${dd}`;
+}
+
+function formatFriendlyDateHi(isoDate: string): string {
+  if (!isoDate) return '';
+  const today = getTodayDateString();
+  if (isoDate === today) return 'Aaj';
+  const base = new Date(`${today}T12:00:00`);
+  base.setDate(base.getDate() + 1);
+  const tomorrow = `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, '0')}-${String(base.getDate()).padStart(2, '0')}`;
+  if (isoDate === tomorrow) return 'Kal';
+  const parsed = new Date(`${isoDate}T12:00:00`);
+  if (Number.isNaN(parsed.getTime())) return isoDate;
+  return parsed.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
+}
+
+function isLegacyAccountNotif(n: NotificationItem): boolean {
+  const t = `${n.title || ''} ${n.message || ''}`.toLowerCase();
+  return t.includes('naya customer register') || t.includes('account banaya hai');
 }
 
 function generateTimeSlotsList(opening: string, closing: string, intervalMinutes: number, salonId: string): TimeSlot[] {
@@ -474,6 +493,12 @@ if (!db.securityPins.receptionPinHashes) db.securityPins.receptionPinHashes = {}
 if (!db.securityPins.customerPinHashes) db.securityPins.customerPinHashes = {};
 if (!db.securityPins.customerResetCodes) db.securityPins.customerResetCodes = {};
 if (!db.securityPins.loginLocks) db.securityPins.loginLocks = {};
+if (!db.securityPins.bookingSecret) {
+  db.securityPins.bookingSecret = crypto.randomBytes(32).toString('hex');
+}
+if (Array.isArray(db.notifications)) {
+  db.notifications = db.notifications.filter((n) => !isLegacyAccountNotif(n)).slice(0, 200);
+}
 
 // Migrate legacy plaintext PINs into salted scrypt hashes cleanly without breaking existing shop owner
 if (db.securityPins.ownerPin) {
@@ -677,6 +702,62 @@ function verifyPortalToken(req: Request): PortalSession | null {
   } catch {
     return null;
   }
+}
+
+function getBookingTokenSecret(): string {
+  if (!db.securityPins.bookingSecret) {
+    db.securityPins.bookingSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return db.securityPins.bookingSecret;
+}
+
+function signCustomerBookingToken(bookingId: string, phone10: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      bid: bookingId,
+      ph: normalizePhone10(phone10),
+      exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', getBookingTokenSecret()).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function extractVerifiedCustomerBookings(req: Request): {
+  bookingIds: Set<string>;
+  phones: Set<string>;
+} {
+  const bookingIds = new Set<string>();
+  const phones = new Set<string>();
+  const rawHeader = String(req.headers['x-booking-tokens'] || '').trim();
+  if (!rawHeader) return { bookingIds, phones };
+  const secret = getBookingTokenSecret();
+  const tokens = rawHeader
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 12);
+  for (const token of tokens) {
+    const parts = token.split('.');
+    if (parts.length !== 2) continue;
+    const [payload, sig] = parts;
+    const expectedSig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+    if (!constantTimeMatch(sig, expectedSig)) continue;
+    try {
+      const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
+        bid?: string;
+        ph?: string;
+        exp?: number;
+      };
+      if (!parsed.exp || parsed.exp < Date.now()) continue;
+      if (parsed.bid) bookingIds.add(parsed.bid);
+      const p10 = normalizePhone10(parsed.ph);
+      if (p10.length === 10) phones.add(p10);
+    } catch {
+      // Ignore malformed token
+    }
+  }
+  return { bookingIds, phones };
 }
 
 function requireRoles(req: Request, res: Response, allowedRoles: UserRole[]): PortalSession | null {
@@ -1082,7 +1163,7 @@ async function startServer() {
       res.header('Vary', 'Origin');
     }
     res.header('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Booking-Tokens');
     if (req.method === 'OPTIONS') {
       res.sendStatus(204);
       return;
@@ -1259,7 +1340,9 @@ async function startServer() {
         commissions: db.commissions,
         attendance: db.attendance,
         serviceHistory: db.serviceHistory,
-        notifications: db.notifications,
+        notifications: db.notifications.filter(
+          (n) => (n.recipient_role === 'OWNER' || n.recipient_role === 'RECEPTION') && !isLegacyAccountNotif(n)
+        ),
       });
       return;
     }
@@ -1281,7 +1364,7 @@ async function startServer() {
         attendance: db.attendance,
         serviceHistory: db.serviceHistory,
         notifications: db.notifications.filter(
-          (n) => n.recipient_role === 'OWNER' || n.recipient_role === 'RECEPTION'
+          (n) => (n.recipient_role === 'OWNER' || n.recipient_role === 'RECEPTION') && !isLegacyAccountNotif(n)
         ),
       });
       return;
@@ -1289,6 +1372,8 @@ async function startServer() {
 
     if (session?.role === 'STAFF' && session.staffId) {
       const todayStr = getTodayDateString();
+      const myStaff = db.staff.find((s) => s.id === session.staffId);
+      const myStaffPhone = normalizePhone10(session.phone || myStaff?.phone);
       res.json({
         ...basePayload,
         staff: db.staff
@@ -1313,7 +1398,10 @@ async function startServer() {
         attendance: db.attendance.filter((a) => a.staff_id === session.staffId),
         serviceHistory: db.serviceHistory,
         notifications: db.notifications.filter(
-          (n) => n.recipient_role === 'STAFF' && n.recipient_phone === session.phone
+          (n) =>
+            n.recipient_role === 'STAFF' &&
+            normalizePhone10(n.recipient_phone) === myStaffPhone &&
+            !isLegacyAccountNotif(n)
         ),
       });
       return;
@@ -1359,10 +1447,23 @@ async function startServer() {
       return;
     }
 
-    // Unauthenticated public visitor: ZERO PII, ZERO financial metrics, anonymized queue slots only
-    const anonymizedBookings: Booking[] = bookingsWithServices
-      .filter((b) => b.status !== 'CANCELLED')
-      .map((b) => ({
+    // Unauthenticated Express Customer: ZERO PII leaked for others;
+    // cryptographically verified X-Booking-Tokens reveal only THIS device's own booking(s) & alerts.
+    const verifiedClient = extractVerifiedCustomerBookings(req);
+    const nowMs = Date.now();
+    const scopedPublicBookings: Booking[] = [];
+    for (const b of bookingsWithServices) {
+      const bPhone = normalizePhone10(b.customer_phone);
+      const isMine = verifiedClient.bookingIds.has(b.id) || (bPhone.length === 10 && verifiedClient.phones.has(bPhone));
+      if (isMine) {
+        const updatedMs = new Date(b.updated_at || b.created_at).getTime();
+        if (b.status !== 'CANCELLED' || nowMs - updatedMs <= 12 * 60 * 60 * 1000) {
+          scopedPublicBookings.push(b);
+        }
+        continue;
+      }
+      if (b.status === 'CANCELLED') continue;
+      scopedPublicBookings.push({
         ...b,
         customer_name: 'Booked',
         customer_phone: '',
@@ -1370,7 +1471,14 @@ async function startServer() {
         total_amount: 0,
         services: [],
         reference_code: undefined,
-      }));
+      });
+    }
+
+    const ownCustomers =
+      verifiedClient.phones.size > 0
+        ? db.customers.filter((c) => verifiedClient.phones.has(normalizePhone10(c.phone)))
+        : [];
+    const ownCustomerIds = new Set(ownCustomers.map((c) => c.id));
 
     res.json({
       ...basePayload,
@@ -1378,15 +1486,25 @@ async function startServer() {
         .filter((s) => s.is_active)
         .map((s) => ({ ...s, commission_pct: 0 })),
       receptionAccounts: [],
-      customers: [],
-      bookings: anonymizedBookings,
+      customers: ownCustomers,
+      bookings: scopedPublicBookings,
       payments: [],
       customerDues: [],
       expenses: [],
       commissions: [],
       attendance: [],
-      serviceHistory: [],
-      notifications: [],
+      serviceHistory:
+        ownCustomerIds.size > 0
+          ? db.serviceHistory.filter((h) => ownCustomerIds.has(h.customer_id))
+          : [],
+      notifications:
+        verifiedClient.phones.size > 0
+          ? db.notifications.filter(
+              (n) =>
+                n.recipient_role === 'CUSTOMER' &&
+                verifiedClient.phones.has(normalizePhone10(n.recipient_phone))
+            )
+          : [],
     });
   });
 
@@ -2219,20 +2337,8 @@ async function startServer() {
 
     db.securityPins.customerPinHashes[customer.id] = hashPin(cleanPin);
 
-    const ownerNote: NotificationItem = {
-      id: crypto.randomUUID(),
-      salon_id: db.salon.id,
-      recipient_role: 'OWNER',
-      title: `Naya Customer Register · ${customer.name}`,
-      message: `${customer.name} (+91 ${cleanPhone}) ne Customer App par apna account banaya hai.`,
-      is_read: false,
-      created_at: now,
-    };
-    db.notifications.unshift(ownerNote);
-
     saveDatabase();
     await syncTableRowToSupabase('customers', customer as unknown as Record<string, unknown>, 'salon_id,phone');
-    await syncTableRowToSupabase('notifications', ownerNote as unknown as Record<string, unknown>);
     await syncAuthStateToSupabase();
     broadcastRealtimeUpdate('CUSTOMER_UPDATED');
 
@@ -2790,15 +2896,27 @@ async function startServer() {
           });
           return;
         }
+        const existingActiveSameDay = db.bookings.find(
+          (b) =>
+            normalizePhone10(b.customer_phone) === normalizedPhoneCheck &&
+            b.booking_date === booking_date &&
+            (b.status === 'WAITING' || b.status === 'IN_PROGRESS')
+        );
+        if (existingActiveSameDay) {
+          res.status(409).json({
+            error: `Aapka ${formatFriendlyDateHi(booking_date)} ke liye Token #${existingActiveSameDay.token_number} (${formatTime12h(existingActiveSameDay.slot_time)}) pehle se active hai. Naya slot book karne ke liye pehle purana slot cancel karein.`,
+          });
+          return;
+        }
         const activeBookingsSameDayForPhone = db.bookings.filter(
           (b) =>
-            b.customer_phone === normalizedPhoneCheck &&
+            normalizePhone10(b.customer_phone) === normalizedPhoneCheck &&
             b.booking_date === booking_date &&
             b.status !== 'CANCELLED'
         ).length;
         if (activeBookingsSameDayForPhone >= 3) {
           res.status(429).json({
-            error: 'Ek mobile number se ek din me maximum 3 active bookings hi ho sakti hain.',
+            error: 'Ek mobile number se ek din me maximum 3 bookings hi ho sakti hain.',
           });
           return;
         }
@@ -3036,40 +3154,62 @@ async function startServer() {
       db.bookingServices.push(...bookingServiceRows);
 
       const slotLabel12h = formatTime12h(slot_time);
-      const notification: NotificationItem = {
+      const friendlyDate = formatFriendlyDateHi(booking_date);
+      const servicesShort = selectedServices.map((s) => s.name).join(' + ');
+
+      const ownerNotification: NotificationItem = {
         id: crypto.randomUUID(),
         salon_id: db.salon.id,
         recipient_role: 'OWNER',
-        title: `New Booking #${tokenNumber} — ${customer.name}`,
-        message: `${selectedServices.map((s) => s.name).join(', ')} with ${assignedBarber.name} at ${slotLabel12h} (${booking_date})`,
+        title: `${resolvedType === 'WALK_IN' ? 'Naya Walk-in' : 'Nayi Booking'} · #${tokenNumber}`,
+        message: `${customer.name} (${customer.phone}) · ${servicesShort} · ${assignedBarber.name} · ${friendlyDate}, ${slotLabel12h}`,
         is_read: false,
         created_at: now,
       };
-      db.notifications.unshift(notification);
+
+      const createdNotifs: NotificationItem[] = [ownerNotification];
+
+      const barberPhone10 = normalizePhone10(assignedBarber.phone);
+      if (barberPhone10.length === 10) {
+        createdNotifs.push({
+          id: crypto.randomUUID(),
+          salon_id: db.salon.id,
+          recipient_role: 'STAFF',
+          recipient_phone: barberPhone10,
+          title: `Aapki Nayi Booking · #${tokenNumber}`,
+          message: `${customer.name} · ${servicesShort} · ${friendlyDate}, ${slotLabel12h}`,
+          is_read: false,
+          created_at: now,
+        });
+      }
 
       const customerConfirmNote: NotificationItem = {
         id: crypto.randomUUID(),
         salon_id: db.salon.id,
         recipient_role: 'CUSTOMER',
         recipient_phone: customer.phone,
-        title: `बुकिंग पक्की · टोकन #${tokenNumber}`,
-        message: `${assignedBarber.name} के साथ ${booking_date} को ${slotLabel12h} पर आपकी सीट बुक हो गई है।`,
+        title: `Slot Book Ho Gaya · #${tokenNumber}`,
+        message: `${friendlyDate}, ${slotLabel12h} · ${assignedBarber.name} (${servicesShort}) · ₹${totalAmount}`,
         is_read: false,
         created_at: now,
       };
-      db.notifications.unshift(customerConfirmNote);
+      createdNotifs.push(customerConfirmNote);
+      db.notifications.unshift(...createdNotifs);
+      db.notifications = db.notifications.slice(0, 200);
 
       saveDatabase();
       await syncTableRowToSupabase('bookings', newBooking as unknown as Record<string, unknown>);
-      await syncTableRowToSupabase('notifications', notification as unknown as Record<string, unknown>);
-      await syncTableRowToSupabase('notifications', customerConfirmNote as unknown as Record<string, unknown>);
+      for (const n of createdNotifs) {
+        await syncTableRowToSupabase('notifications', n as unknown as Record<string, unknown>);
+      }
       for (const bs of bookingServiceRows) {
         await syncTableRowToSupabase('booking_services', bs as unknown as Record<string, unknown>);
       }
 
       const fullBooking = { ...newBooking, services: bookingServiceRows };
+      const bookingToken = signCustomerBookingToken(newBooking.id, customer.phone);
       broadcastRealtimeUpdate('BOOKING_CREATED');
-      res.status(201).json({ booking: fullBooking, customer });
+      res.status(201).json({ booking: fullBooking, customer, booking_token: bookingToken });
     } finally {
       bookingLock = false;
     }
@@ -3078,6 +3218,7 @@ async function startServer() {
   // 6. Update Booking Status (WAITING -> IN_PROGRESS -> COMPLETED / CANCELLED) + Live Customer Alerts
   app.patch('/api/bookings/:id/status', async (req: Request, res: Response) => {
     const session = verifyPortalToken(req);
+    const verifiedClient = extractVerifiedCustomerBookings(req);
     const { id } = req.params;
     const { status, customer_phone } = req.body as {
       status: BookingStatus;
@@ -3101,9 +3242,11 @@ async function startServer() {
         }
       }
     } else {
-      // Allow Express customer to cancel their own booking using matching mobile number + booking UUID
+      // Allow Express customer to cancel their own booking via signed X-Booking-Tokens or matching mobile number
       const reqPhone = normalizePhone10(customer_phone);
-      if (status !== 'CANCELLED' || !reqPhone || reqPhone !== normalizePhone10(booking.customer_phone)) {
+      const tokenMatches = verifiedClient.bookingIds.has(booking.id);
+      const phoneMatches = Boolean(reqPhone) && reqPhone === normalizePhone10(booking.customer_phone);
+      if (status !== 'CANCELLED' || (!tokenMatches && !phoneMatches)) {
         res.status(401).json({ error: 'Login zaroori hai.' });
         return;
       }
@@ -3118,51 +3261,98 @@ async function startServer() {
       db.commissions = db.commissions.filter((c) => c.booking_id !== booking.id);
     }
 
+    const friendlyDate = formatFriendlyDateHi(booking.booking_date);
+    const slotLabel12h = formatTime12h(booking.slot_time);
+    const assignedBarber = db.staff.find((s) => s.id === booking.barber_id);
+    const barberPhone10 = normalizePhone10(assignedBarber?.phone);
+    const cancelledByShop = Boolean(
+      session && (session.role === 'OWNER' || session.role === 'RECEPTION' || session.role === 'STAFF')
+    );
+
     const generatedNotifications: NotificationItem[] = [];
     if (status === 'IN_PROGRESS') {
-      const chairReadyNotif: NotificationItem = {
+      generatedNotifications.push({
         id: crypto.randomUUID(),
         salon_id: db.salon.id,
         recipient_role: 'CUSTOMER',
         recipient_phone: booking.customer_phone,
-        title: `आपकी बारी आ गई! (टोकन #${booking.token_number})`,
-        message: `${booking.barber_name} आपकी सर्विस के लिए तैयार हैं, कृपया कुर्सी पर आएं।`,
+        title: `Aapki Baari Aa Gayi! · #${booking.token_number}`,
+        message: `${booking.barber_name} ki chair khali hai — abhi salon ke andar aayein.`,
         is_read: false,
         created_at: now,
-      };
-      generatedNotifications.push(chairReadyNotif);
+      });
 
       const nextWaiting = db.bookings
         .filter((b) => b.booking_date === booking.booking_date && b.status === 'WAITING' && b.id !== booking.id)
         .sort((a, b) => a.token_number - b.token_number)[0];
       if (nextWaiting) {
-        const nextUpNotif: NotificationItem = {
+        generatedNotifications.push({
           id: crypto.randomUUID(),
           salon_id: db.salon.id,
           recipient_role: 'CUSTOMER',
           recipient_phone: nextWaiting.customer_phone,
-          title: `आपका नंबर अगला है! (टोकन #${nextWaiting.token_number})`,
-          message: `टोकन #${booking.token_number} का काम शुरू हो गया है। कृपया ${formatTime12h(nextWaiting.slot_time)} के लिए सैलून पहुंचें।`,
+          title: `Agla Number Aapka Hai · #${nextWaiting.token_number}`,
+          message: `Token #${booking.token_number} shuru ho gaya hai — ${formatTime12h(nextWaiting.slot_time)} ke liye taiyar rahein.`,
           is_read: false,
           created_at: now,
-        };
-        generatedNotifications.push(nextUpNotif);
+        });
       }
+    } else if (status === 'COMPLETED') {
+      generatedNotifications.push({
+        id: crypto.randomUUID(),
+        salon_id: db.salon.id,
+        recipient_role: 'CUSTOMER',
+        recipient_phone: booking.customer_phone,
+        title: `Service Poori Hui · #${booking.token_number}`,
+        message: `${booking.barber_name} ke saath aapki service complete ho gayi · Bill ₹${booking.total_amount}. Dhanyawad!`,
+        is_read: false,
+        created_at: now,
+      });
     } else if (status === 'CANCELLED') {
       generatedNotifications.push({
         id: crypto.randomUUID(),
         salon_id: db.salon.id,
         recipient_role: 'CUSTOMER',
         recipient_phone: booking.customer_phone,
-        title: `बुकिंग रद्द हुई (टोकन #${booking.token_number})`,
-        message: `${booking.booking_date} को ${formatTime12h(booking.slot_time)} वाली बुकिंग रद्द कर दी गई है।`,
+        title: cancelledByShop
+          ? `Booking Cancel Hui · #${booking.token_number}`
+          : `Slot Cancel Ho Gaya · #${booking.token_number}`,
+        message: cancelledByShop
+          ? `Salon ne ${friendlyDate}, ${slotLabel12h} (${booking.barber_name}) ki booking cancel kar di hai. Naya slot book kar sakte hain.`
+          : `Aapne ${friendlyDate}, ${slotLabel12h} (${booking.barber_name}) ka slot cancel kar diya hai.`,
         is_read: false,
         created_at: now,
       });
+
+      // Notify Malik, Reception & assigned Staff when customer cancels so chair opens immediately
+      if (!cancelledByShop) {
+        generatedNotifications.push({
+          id: crypto.randomUUID(),
+          salon_id: db.salon.id,
+          recipient_role: 'OWNER',
+          title: `Booking Cancel · #${booking.token_number}`,
+          message: `${booking.customer_name} ne ${friendlyDate}, ${slotLabel12h} (${booking.barber_name}) ka slot cancel kiya.`,
+          is_read: false,
+          created_at: now,
+        });
+        if (barberPhone10.length === 10) {
+          generatedNotifications.push({
+            id: crypto.randomUUID(),
+            salon_id: db.salon.id,
+            recipient_role: 'STAFF',
+            recipient_phone: barberPhone10,
+            title: `Slot Khali Hua · #${booking.token_number}`,
+            message: `${booking.customer_name} ne ${friendlyDate}, ${slotLabel12h} ka slot cancel kiya.`,
+            is_read: false,
+            created_at: now,
+          });
+        }
+      }
     }
 
     if (generatedNotifications.length > 0) {
       db.notifications.unshift(...generatedNotifications);
+      db.notifications = db.notifications.slice(0, 200);
     }
 
     saveDatabase();
@@ -3203,6 +3393,7 @@ async function startServer() {
     const oldDate = booking.booking_date;
     const oldTime = booking.slot_time;
     const oldPrice = booking.total_amount;
+    const oldBarberId = booking.barber_id;
 
     if (booking_date !== undefined && String(booking_date).trim()) {
       booking.booking_date = String(booking_date).trim();
@@ -3229,68 +3420,148 @@ async function startServer() {
     }
     booking.updated_at = now;
 
-    const changes: string[] = [];
-    if (booking.slot_time !== oldTime || booking.booking_date !== oldDate) {
-      changes.push(`नया समय: ${formatTime12h(booking.slot_time)} (${booking.booking_date})`);
+    const dateChanged = booking.booking_date !== oldDate;
+    const timeChanged = booking.slot_time !== oldTime;
+    const barberChanged = booking.barber_id !== oldBarberId;
+    const priceChanged = booking.total_amount !== oldPrice;
+
+    const oldDateFriendly = formatFriendlyDateHi(oldDate);
+    const newDateFriendly = formatFriendlyDateHi(booking.booking_date);
+    const oldTime12h = formatTime12h(oldTime);
+    const newTime12h = formatTime12h(booking.slot_time);
+
+    let alertTitle = `Booking Update · #${booking.token_number}`;
+    let alertMessage = '';
+
+    if (dateChanged && timeChanged) {
+      alertTitle = `Date aur Time Badla · #${booking.token_number}`;
+      alertMessage = `Ab aapka slot ${newDateFriendly}, ${newTime12h} par hai (pehle ${oldDateFriendly}, ${oldTime12h} tha) · ${booking.barber_name}`;
+    } else if (dateChanged) {
+      alertTitle = `Date Badal Gayi · #${booking.token_number}`;
+      alertMessage = `Nayi date: ${newDateFriendly}, ${newTime12h} (pehle ${oldDateFriendly} tha) · ${booking.barber_name}`;
+    } else if (timeChanged) {
+      alertTitle = `Time Badal Gaya · #${booking.token_number}`;
+      const shiftNum = shift_minutes !== undefined ? Number(shift_minutes) : 0;
+      const shiftTag =
+        shiftNum > 0
+          ? ` (+${shiftNum} min)`
+          : shiftNum < 0
+          ? ` (-${Math.abs(shiftNum)} min)`
+          : '';
+      alertMessage = `Naya time: ${newTime12h}${shiftTag} (pehle ${oldTime12h} tha) · ${newDateFriendly} · ${booking.barber_name}`;
+    } else if (barberChanged) {
+      alertTitle = `Stylist Update · #${booking.token_number}`;
+      alertMessage = `${newDateFriendly}, ${newTime12h} ko ab aapka kaam ${booking.barber_name} karenge.`;
+    } else if (priceChanged) {
+      alertTitle = `Bill Update · #${booking.token_number}`;
+      alertMessage = `Naya bill: ₹${booking.total_amount} · ${newDateFriendly}, ${newTime12h}`;
+    } else {
+      alertMessage = `Booking time: ${newDateFriendly}, ${newTime12h} · ${booking.barber_name}`;
     }
-    if (booking.total_amount !== oldPrice) {
-      changes.push(`नया बिल: ₹${booking.total_amount}`);
-    }
+
     const reasonText = delay_reason ? String(delay_reason).trim() : '';
-    const shiftNum = shift_minutes !== undefined ? Number(shift_minutes) : 0;
-    const autoShiftMsg =
-      shiftNum > 0
-        ? ` — समय ${shiftNum} मिनट आगे बढ़ाया गया।`
-        : shiftNum < 0
-        ? ` — समय ${Math.abs(shiftNum)} मिनट पहले किया गया।`
-        : ' — सैलून ने आपका समय अपडेट किया है।';
+    if (reasonText) {
+      alertMessage = `${alertMessage} (${reasonText})`;
+    }
 
     const customerAlert: NotificationItem = {
       id: crypto.randomUUID(),
       salon_id: db.salon.id,
       recipient_role: 'CUSTOMER',
       recipient_phone: booking.customer_phone,
-      title:
-        booking.slot_time !== oldTime || booking.booking_date !== oldDate
-          ? `समय बदला · टोकन #${booking.token_number}`
-          : `बुकिंग अपडेट · टोकन #${booking.token_number}`,
-      message: `${changes.join(' · ') || `बुकिंग समय: ${formatTime12h(booking.slot_time)}`}${
-        reasonText ? ` — ${reasonText}` : autoShiftMsg
-      }`,
+      title: alertTitle,
+      message: alertMessage,
       is_read: false,
       created_at: now,
     };
-    db.notifications.unshift(customerAlert);
+    const updateNotifs: NotificationItem[] = [customerAlert];
+
+    if ((dateChanged || timeChanged || barberChanged) && session.role !== 'STAFF') {
+      const assignedBarber = db.staff.find((s) => s.id === booking.barber_id);
+      const barberPhone10 = normalizePhone10(assignedBarber?.phone);
+      if (barberPhone10.length === 10) {
+        updateNotifs.push({
+          id: crypto.randomUUID(),
+          salon_id: db.salon.id,
+          recipient_role: 'STAFF',
+          recipient_phone: barberPhone10,
+          title: `Time Update · #${booking.token_number}`,
+          message: `${booking.customer_name} ka slot ab ${newDateFriendly}, ${newTime12h} hai.`,
+          is_read: false,
+          created_at: now,
+        });
+      }
+    }
+
+    db.notifications.unshift(...updateNotifs);
+    db.notifications = db.notifications.slice(0, 200);
 
     saveDatabase();
     const cleanRow = { ...booking } as Record<string, unknown>;
     delete cleanRow.services;
     await syncTableRowToSupabase('bookings', cleanRow);
-    await syncTableRowToSupabase('notifications', customerAlert as unknown as Record<string, unknown>);
+    for (const n of updateNotifs) {
+      await syncTableRowToSupabase('notifications', n as unknown as Record<string, unknown>);
+    }
     broadcastRealtimeUpdate('BOOKING_RESCHEDULED');
     res.json({ booking, notification: customerAlert });
   });
 
   app.patch('/api/notifications/mark-read', async (req: Request, res: Response) => {
-    const session = requireRoles(req, res, ['OWNER', 'RECEPTION', 'STAFF', 'CUSTOMER']);
-    if (!session) return;
-    const phone =
-      session.role === 'CUSTOMER'
-        ? normalizePhone10(session.phone)
-        : req.body?.phone
-        ? normalizePhone10(req.body.phone)
-        : undefined;
-    const role = session.role === 'CUSTOMER' ? 'CUSTOMER' : req.body?.role;
+    const session = verifyPortalToken(req);
+    const verifiedClient = extractVerifiedCustomerBookings(req);
+    if (!session && verifiedClient.phones.size === 0) {
+      res.status(401).json({ error: 'Login zaroori hai.' });
+      return;
+    }
+
     const updated: NotificationItem[] = [];
-    for (const n of db.notifications) {
-      if (phone && normalizePhone10(n.recipient_phone) === phone && !n.is_read) {
-        n.is_read = true;
-        updated.push(n);
-      } else if (!phone && role && n.recipient_role === role && !n.is_read) {
-        n.is_read = true;
-        updated.push(n);
+    if (session?.role === 'CUSTOMER') {
+      const myPhone = normalizePhone10(session.phone);
+      for (const n of db.notifications) {
+        if (n.recipient_role === 'CUSTOMER' && normalizePhone10(n.recipient_phone) === myPhone && !n.is_read) {
+          n.is_read = true;
+          updated.push(n);
+        }
+      }
+    } else if (!session && verifiedClient.phones.size > 0) {
+      for (const n of db.notifications) {
+        if (
+          n.recipient_role === 'CUSTOMER' &&
+          verifiedClient.phones.has(normalizePhone10(n.recipient_phone)) &&
+          !n.is_read
+        ) {
+          n.is_read = true;
+          updated.push(n);
+        }
+      }
+    } else if (session) {
+      const targetPhone = req.body?.phone ? normalizePhone10(req.body.phone) : undefined;
+      const targetRole = req.body?.role;
+      for (const n of db.notifications) {
+        if (session.role === 'STAFF') {
+          if (
+            n.recipient_role === 'STAFF' &&
+            normalizePhone10(n.recipient_phone) === normalizePhone10(session.phone) &&
+            !n.is_read
+          ) {
+            n.is_read = true;
+            updated.push(n);
+          }
+        } else if (targetPhone && normalizePhone10(n.recipient_phone) === targetPhone && !n.is_read) {
+          n.is_read = true;
+          updated.push(n);
+        } else if (
+          !targetPhone &&
+          (targetRole ? n.recipient_role === targetRole : n.recipient_role === 'OWNER' || n.recipient_role === 'RECEPTION') &&
+          !n.is_read
+        ) {
+          n.is_read = true;
+          updated.push(n);
+        }
       }
     }
+
     saveDatabase();
     for (const n of updated) {
       await syncTableRowToSupabase('notifications', n as unknown as Record<string, unknown>);

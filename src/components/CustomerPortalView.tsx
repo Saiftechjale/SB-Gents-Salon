@@ -19,6 +19,7 @@ import {
   Tag,
   User,
   Users,
+  X,
 } from 'lucide-react';
 import type {
   Booking,
@@ -27,7 +28,7 @@ import type {
   SalonBootstrapData,
 } from '../types/salon';
 import { Language } from '../lib/i18n';
-import { apiFetch } from '../lib/api';
+import { apiFetch, addCustomerBookingToken } from '../lib/api';
 import { playAlertChime, requestNotificationPermission, sendNativeNotification } from '../lib/alerts';
 import {
   buildCustomerBookingToSalonText,
@@ -178,6 +179,8 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
   const proximityAlertSentRef = useRef<Set<string>>(new Set());
   const seenNotifIdsRef = useRef<Set<string>>(new Set());
   const notifInitRef = useRef<boolean>(false);
+  const submittingRef = useRef<boolean>(false);
+  const [dismissedAlertIds, setDismissedAlertIds] = useState<string[]>([]);
 
   // Sync saved customer profile when phone matches DB
   const matchedCustomer = useMemo(() => {
@@ -375,6 +378,33 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
     return null;
   }, [data.bookings, trackQuery, lastBookedId, customerPhone]);
 
+  const myCancelledBooking = useMemo<Booking | null>(() => {
+    if (myTrackedBooking || !lastBookedId) return null;
+    const found = data.bookings.find((b) => b.id === lastBookedId && b.status === 'CANCELLED');
+    return found || null;
+  }, [data.bookings, myTrackedBooking, lastBookedId]);
+
+  const activeBookingForSelectedDate = useMemo<Booking | null>(() => {
+    const cleanPhone = customerPhone.replace(/\D/g, '').slice(-10);
+    if (cleanPhone.length === 10) {
+      const byPhone = data.bookings.find(
+        (b) =>
+          b.booking_date === selectedDate &&
+          b.customer_phone.replace(/\D/g, '').slice(-10) === cleanPhone &&
+          (b.status === 'WAITING' || b.status === 'IN_PROGRESS')
+      );
+      if (byPhone) return byPhone;
+    }
+    if (
+      myTrackedBooking &&
+      myTrackedBooking.booking_date === selectedDate &&
+      (myTrackedBooking.status === 'WAITING' || myTrackedBooking.status === 'IN_PROGRESS')
+    ) {
+      return myTrackedBooking;
+    }
+    return null;
+  }, [data.bookings, customerPhone, selectedDate, myTrackedBooking]);
+
   // Queue metrics for Screen 2
   const queueDate = myTrackedBooking?.booking_date || todayStr;
   const dayQueue = useMemo(
@@ -441,27 +471,46 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
     return base;
   }, [dayQueue, myTrackedBooking]);
 
-  // Token-isolated Hindi notifications for tracked booking
+  // Token-isolated clear Hinglish notifications for customer (including time/date shift & cancel)
   const myTokenAlerts = useMemo(() => {
-    const phone = (myTrackedBooking?.customer_phone || customerPhone)
+    const refBooking = myTrackedBooking || myCancelledBooking;
+    const phone = (refBooking?.customer_phone || customerPhone)
       .replace(/\D/g, '')
       .slice(-10);
-    if (phone.length < 10) return [];
     return data.notifications
       .filter((n) => {
         if (n.recipient_role !== 'CUSTOMER') return false;
         const nPhone = (n.recipient_phone || '').replace(/\D/g, '').slice(-10);
-        if (nPhone !== phone) return false;
-        if (!myTrackedBooking) return true;
+        if (phone.length === 10 && nPhone && nPhone !== phone) return false;
+        if (!refBooking) return phone.length === 10 && nPhone === phone;
         const createdMs = new Date(n.created_at).getTime();
-        const bCreatedMs = new Date(myTrackedBooking.created_at).getTime() - 2000;
-        const tokenPattern = new RegExp(`#${myTrackedBooking.token_number}(?!\\d)`);
-        return createdMs >= bCreatedMs && tokenPattern.test(n.title);
+        const bCreatedMs = new Date(refBooking.created_at).getTime() - 5000;
+        const tokenPattern = new RegExp(`#${refBooking.token_number}(?!\\d)`);
+        return createdMs >= bCreatedMs && tokenPattern.test(`${n.title} ${n.message}`);
       })
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
-  }, [data.notifications, myTrackedBooking, customerPhone]);
+  }, [data.notifications, myTrackedBooking, myCancelledBooking, customerPhone]);
 
-  // Real-time sound + notification on new customer alert
+  const latestUnreadAlert = useMemo(
+    () => myTokenAlerts.find((n) => !n.is_read && !dismissedAlertIds.includes(n.id)) || null,
+    [myTokenAlerts, dismissedAlertIds]
+  );
+
+  const handleDismissAlert = async (alertId: string) => {
+    setDismissedAlertIds((prev) => (prev.includes(alertId) ? prev : [...prev, alertId]));
+    try {
+      await apiFetch('/api/notifications/mark-read', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role: 'CUSTOMER' }),
+      });
+      await onRefresh();
+    } catch {
+      // Ignore dismiss network error
+    }
+  };
+
+  // Real-time sound + notification on new fresh customer alert
   useEffect(() => {
     if (!notifInitRef.current) {
       myTokenAlerts.forEach((n) => seenNotifIdsRef.current.add(n.id));
@@ -471,10 +520,12 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
     for (const n of myTokenAlerts) {
       if (!seenNotifIdsRef.current.has(n.id)) {
         seenNotifIdsRef.current.add(n.id);
-        if (!n.is_read) {
-          playAlertChime('customer', { repeatCount: 3, vibrate: true });
+        const ts = new Date(n.created_at).getTime();
+        const isFresh = !Number.isNaN(ts) && Math.abs(Date.now() - ts) <= 120_000;
+        if (!n.is_read && isFresh) {
+          playAlertChime('customer', { repeatCount: 2, vibrate: true });
           notify('success', `${n.title}: ${n.message}`);
-          sendNativeNotification(n.title, n.message);
+          sendNativeNotification(n.title, n.message, n.id);
         }
       }
     }
@@ -520,6 +571,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
     dateStr?: string;
     slotTime?: string;
   }) => {
+    if (submittingRef.current || submitting) return;
     const cleanPhone = customerPhone.replace(/\D/g, '').slice(-10);
     const cleanName = customerName.trim();
     const useServices = opts?.serviceIds || selectedServiceIds;
@@ -544,6 +596,21 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
       return;
     }
 
+    const existingActiveSameDate = data.bookings.find(
+      (b) =>
+        b.booking_date === useDate &&
+        b.customer_phone.replace(/\D/g, '').slice(-10) === cleanPhone &&
+        (b.status === 'WAITING' || b.status === 'IN_PROGRESS')
+    );
+    if (existingActiveSameDate) {
+      notify(
+        'error',
+        `Token #${existingActiveSameDate.token_number} (${formatSlot12h(existingActiveSameDate.slot_time)}) pehle se active hai`
+      );
+      setActiveTab('QUEUE');
+      return;
+    }
+
     localStorage.setItem('sb_customer_phone', cleanPhone);
     localStorage.setItem('sb_customer_name', cleanName);
     void requestNotificationPermission();
@@ -555,6 +622,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
         ? 'OWNER_PREFERRED'
         : 'SPECIFIC_STAFF';
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const res = await apiFetch('/api/bookings', {
@@ -582,6 +650,9 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
         notify('error', json.error || 'बुकिंग नहीं हो सकी');
         return;
       }
+      if (json.booking_token) {
+        addCustomerBookingToken(json.booking_token);
+      }
       const created = json.booking as Booking;
       setLastBookedId(created.id);
       localStorage.setItem('sb_last_booking_id', created.id);
@@ -589,11 +660,12 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
       setPromoInput('');
       await onRefresh();
       playAlertChime('customer', { repeatCount: 2, vibrate: true });
-      notify('success', `बुकिंग पक्की! आपका टोकन #${created.token_number} है`);
+      notify('success', `Slot Book Ho Gaya! Token #${created.token_number} (${formatSlot12h(created.slot_time)})`);
       setActiveTab('QUEUE');
     } catch (e) {
       notify('error', String(e));
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -606,7 +678,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           status: 'CANCELLED',
-          customer_phone: booking.customer_phone,
+          customer_phone: booking.customer_phone || customerPhone,
         }),
       });
       const json = await res.json().catch(() => ({}));
@@ -660,8 +732,12 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
       const itemSum = items.reduce((s, i) => s + Number(i.price || 0), 0);
       const subtotal = Number(myTrackedBooking.subtotal_amount ?? itemSum);
       const discountAmount = Math.max(0, Number(myTrackedBooking.discount_amount || 0));
+      const safeLabel =
+        myTrackedBooking.customer_name && myTrackedBooking.customer_name !== 'Booked'
+          ? myTrackedBooking.customer_name
+          : customerName.trim() || matchedCustomer?.name || 'Customer';
       return {
-        customerLabel: myTrackedBooking.customer_name,
+        customerLabel: safeLabel,
         stylistName: cleanDisplayName(myTrackedBooking.barber_name),
         chairNo: barberIdx >= 0 ? barberIdx + 1 : 1,
         statusLabel:
@@ -818,6 +894,31 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
       </header>
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-3.5 sm:px-6 pt-[max(0.65rem,env(safe-area-inset-top))] md:pt-5 pb-[calc(4.6rem+env(safe-area-inset-bottom))] md:pb-6">
+        {/* Global Live Salon Alert Banner (Time/Date change, Chair Ready, Cancel) */}
+        {latestUnreadAlert && (
+          <div className="mb-3 rounded-2xl bg-[#141028] dark:bg-purple-950/90 text-white px-3.5 py-2.5 shadow-lg border border-purple-400/40 flex items-start justify-between gap-2.5">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <Bell className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-amber-300 truncate">
+                  {latestUnreadAlert.title}
+                </div>
+                <div className="text-[11px] font-medium text-white/90 leading-snug">
+                  {normalizeTimesInText12h(latestUnreadAlert.message)}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleDismissAlert(latestUnreadAlert.id)}
+              className="px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-[11px] font-extrabold shrink-0 flex items-center gap-1"
+            >
+              <span>OK</span>
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )}
+
         {/* HOME TAB: Compact zero-scroll mobile + 2-column balanced desktop */}
         {activeTab === 'HOME' && (() => {
           const waitingCount = dayQueue.filter((b) => b.status === 'WAITING').length;
@@ -1454,13 +1555,34 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                     </span>
                   </div>
 
+                  {activeBookingForSelectedDate && (
+                    <div className="rounded-xl bg-[#EDE9FE] dark:bg-purple-950/50 border border-[#6C3BF5]/30 px-3 py-2 flex items-center justify-between gap-2">
+                      <div className="min-w-0 text-[11px] font-bold text-[#5B21B6] dark:text-purple-200 truncate">
+                        Token #{activeBookingForSelectedDate.token_number} ({formatSlot12h(activeBookingForSelectedDate.slot_time)} · {cleanDisplayName(activeBookingForSelectedDate.barber_name).split(' ')[0]}) pehle se book hai
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('QUEUE')}
+                        className="px-2.5 py-1 rounded-lg bg-[#6C3BF5] text-white text-[10px] font-extrabold shrink-0 whitespace-nowrap"
+                      >
+                        Queue Dekhein
+                      </button>
+                    </div>
+                  )}
+
                   <button
                     type="button"
-                    disabled={submitting}
+                    disabled={submitting || Boolean(activeBookingForSelectedDate)}
                     onClick={() => submitBooking()}
                     className="w-full py-3 rounded-2xl sb-gradient text-white font-extrabold text-sm sm:text-base flex items-center justify-center gap-2 shadow-lg shadow-purple-500/25 active:scale-[0.99] transition-transform disabled:opacity-60 min-h-[44px]"
                   >
-                    <span>{submitting ? 'Booking ho rahi hai...' : 'Slot book karo'}</span>
+                    <span>
+                      {submitting
+                        ? 'Booking ho rahi hai...'
+                        : activeBookingForSelectedDate
+                        ? `Token #${activeBookingForSelectedDate.token_number} Active Hai`
+                        : 'Slot book karo'}
+                    </span>
                     <ArrowRight className="w-4 h-4 sm:w-5 sm:h-5" />
                   </button>
                 </div>
@@ -1639,15 +1761,61 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                 <div className="rounded-xl bg-[#EDE9FE] dark:bg-purple-950/40 px-3 py-2 flex items-center gap-2 text-[11px] font-bold text-[#5B21B6] dark:text-purple-200">
                   <Bell className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                   <span className="truncate">
-                    {myTokenAlerts[0]?.message
-                      ? normalizeTimesInText12h(myTokenAlerts[0].message)
-                      : 'Time badalne par ya number aane par live alert yahan dikhega'}
+                    {myTokenAlerts[0]
+                      ? `${myTokenAlerts[0].title}: ${normalizeTimesInText12h(myTokenAlerts[0].message)}`
+                      : 'Time/Date badalne ya cancel hone par live alert yahan dikhega'}
                   </span>
                 </div>
               </div>
 
               {/* Right Column on Desktop: Live Queue List + Quick WhatsApp / Cancel */}
               <div className="lg:col-span-7 space-y-2.5">
+                {myCancelledBooking && !myTrackedBooking && (
+                  <div className="sb-card border-2 border-rose-300 dark:border-rose-800 p-3.5 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-extrabold text-rose-600 dark:text-rose-400">
+                        Token #{myCancelledBooking.token_number} Cancel Ho Gaya
+                      </div>
+                      <div className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                        {formatShortDate(myCancelledBooking.booking_date)} · {formatSlot12h(myCancelledBooking.slot_time)} · {cleanDisplayName(myCancelledBooking.barber_name).split(' ')[0]}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLastBookedId('');
+                        localStorage.removeItem('sb_last_booking_id');
+                        setActiveTab('BOOKING');
+                      }}
+                      className="px-3 py-2 rounded-xl bg-[#6C3BF5] text-white text-xs font-extrabold shrink-0 whitespace-nowrap"
+                    >
+                      Naya Slot Book
+                    </button>
+                  </div>
+                )}
+
+                {myTrackedBooking && (
+                  <div className="sb-card px-3.5 py-2.5 flex items-center justify-between gap-2 bg-white dark:bg-slate-900">
+                    <div className="min-w-0">
+                      <div className="text-xs font-extrabold text-[#141028] dark:text-white truncate">
+                        {(myTrackedBooking.customer_name && myTrackedBooking.customer_name !== 'Booked'
+                          ? myTrackedBooking.customer_name
+                          : displayCustomerName) || 'Aap'}{' '}
+                        <span className="text-[#6C3BF5]">· #{myTrackedBooking.token_number}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 tabular-nums truncate">
+                        {(myTrackedBooking.customer_phone || customerPhone).length === 10
+                          ? `+91 ${myTrackedBooking.customer_phone || customerPhone}`
+                          : 'Saved Slot'}{' '}
+                        · {formatShortDate(myTrackedBooking.booking_date)}
+                      </div>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-lg bg-[#EDE9FE] dark:bg-purple-950/60 text-[#5B21B6] dark:text-purple-200 text-[11px] font-extrabold tabular-nums shrink-0">
+                      ₹{Number(myTrackedBooking.total_amount || 0)}
+                    </span>
+                  </div>
+                )}
+
                 <div className="sb-card overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
                   {dayQueue.length === 0 ? (
                     <div className="p-4 text-center space-y-2">
@@ -1687,6 +1855,16 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                           ? 'text-emerald-600'
                           : 'text-slate-600 dark:text-slate-300';
 
+                      const rowDisplayName = isMine
+                        ? `${
+                            (item.customer_name && item.customer_name !== 'Booked'
+                              ? item.customer_name
+                              : displayCustomerName) || 'Aap'
+                          } (Aap)`
+                        : item.customer_name === 'Booked'
+                        ? `Customer #${item.token_number}`
+                        : item.customer_name;
+
                       return (
                         <div
                           key={item.id}
@@ -1708,7 +1886,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                             </span>
                             <div className="min-w-0">
                               <div className="text-xs sm:text-sm font-extrabold text-[#141028] dark:text-white truncate">
-                                {isMine ? `${item.customer_name} (Aap)` : item.customer_name}
+                                {rowDisplayName}
                               </div>
                               <div className="text-[11px] font-medium text-slate-400 truncate">
                                 {cleanDisplayName(item.barber_name).split(' ')[0]} ·{' '}

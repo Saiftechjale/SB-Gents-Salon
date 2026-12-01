@@ -41,6 +41,7 @@ import {
   getInitials,
   getLocalTodayStr,
 } from '../lib/salonUiHelpers';
+import { RoleAlertsButton } from './RoleAlertsButton';
 import type { AppPortalRole } from './LoginScreen';
 
 export type ReceptionTab = 'AAJ' | 'WALKIN' | 'BILLING' | 'MORE';
@@ -73,6 +74,7 @@ export const ReceptionPortalView: React.FC<ReceptionPortalViewProps> = ({
   const [activeTab, setActiveTab] = useState<ReceptionTab>('AAJ');
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [modalTimeDraft, setModalTimeDraft] = useState<string>('');
+  const [modalDateDraft, setModalDateDraft] = useState<string>('');
   const todayStr = getLocalTodayStr();
 
   useEffect(() => {
@@ -321,29 +323,42 @@ export const ReceptionPortalView: React.FC<ReceptionPortalViewProps> = ({
 
   const handleAdjustBookingTime = async (
     booking: Booking,
-    opts: { shiftMinutes?: number; slotTime?: string }
+    opts: { shiftMinutes?: number; slotTime?: string; bookingDate?: string }
   ) => {
     try {
+      const payload: Record<string, unknown> = {};
+      if (opts.bookingDate && opts.bookingDate !== booking.booking_date) {
+        payload.booking_date = opts.bookingDate;
+      }
+      if (opts.slotTime && opts.slotTime !== booking.slot_time) {
+        payload.slot_time = opts.slotTime;
+      } else if (opts.shiftMinutes) {
+        payload.shift_minutes = opts.shiftMinutes;
+      }
+      if (Object.keys(payload).length === 0) return;
+
       const res = await apiFetch(`/api/bookings/${booking.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          opts.slotTime ? { slot_time: opts.slotTime } : { shift_minutes: opts.shiftMinutes || 0 }
-        ),
+        body: JSON.stringify(payload),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
-        notify('error', json.error || 'Time update nahi hua');
+        notify('error', json.error || 'Update nahi hua');
         return;
       }
       if (json.booking) {
-        setSelectedBookingModal(json.booking as Booking);
-        setModalTimeDraft((json.booking as Booking).slot_time);
+        const updated = json.booking as Booking;
+        setSelectedBookingModal(updated);
+        setModalTimeDraft(updated.slot_time);
+        setModalDateDraft(updated.booking_date);
       }
       await onRefresh();
       notify(
         'success',
-        opts.slotTime
+        opts.bookingDate && opts.bookingDate !== booking.booking_date
+          ? `Date ${formatShortDate(opts.bookingDate)} update ho gayi`
+          : opts.slotTime
           ? `Time ${formatSlot12h(opts.slotTime)} set ho gaya`
           : `Time ${(opts.shiftMinutes || 0) > 0 ? `+${opts.shiftMinutes}` : opts.shiftMinutes}m update hua`
       );
@@ -545,13 +560,20 @@ export const ReceptionPortalView: React.FC<ReceptionPortalViewProps> = ({
             ))}
           </nav>
 
-          <button
-            type="button"
-            onClick={onOpenLogin}
-            className="px-3 py-1.5 rounded-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300 shadow-sm whitespace-nowrap"
-          >
-            Switch Role
-          </button>
+          <div className="flex items-center gap-2">
+            <RoleAlertsButton
+              notifications={data.notifications}
+              targetRole="RECEPTION"
+              onRefresh={onRefresh}
+            />
+            <button
+              type="button"
+              onClick={onOpenLogin}
+              className="px-3 py-1.5 rounded-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300 shadow-sm whitespace-nowrap"
+            >
+              Switch Role
+            </button>
+          </div>
         </div>
       </header>
 
@@ -1337,7 +1359,7 @@ export const ReceptionPortalView: React.FC<ReceptionPortalViewProps> = ({
             {selectedBookingModal.status !== 'COMPLETED' && (
               <div className="rounded-2xl bg-[#F8F7FC] dark:bg-slate-950 p-3 space-y-2">
                 <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
-                  Time Ghatayein / Badhayein
+                  Time / Date Update
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {[-10, -5, 5, 10, 15].map((mins) => (
@@ -1357,20 +1379,30 @@ export const ReceptionPortalView: React.FC<ReceptionPortalViewProps> = ({
                     </button>
                   ))}
                   <input
+                    type="date"
+                    value={modalDateDraft || selectedBookingModal.booking_date}
+                    onChange={(e) => setModalDateDraft(e.target.value)}
+                    className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs font-bold tabular-nums"
+                  />
+                  <input
                     type="time"
                     value={modalTimeDraft || selectedBookingModal.slot_time}
                     onChange={(e) => setModalTimeDraft(e.target.value)}
                     className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs font-bold tabular-nums"
                   />
-                  {modalTimeDraft && modalTimeDraft !== selectedBookingModal.slot_time && (
+                  {((modalTimeDraft && modalTimeDraft !== selectedBookingModal.slot_time) ||
+                    (modalDateDraft && modalDateDraft !== selectedBookingModal.booking_date)) && (
                     <button
                       type="button"
                       onClick={() =>
-                        handleAdjustBookingTime(selectedBookingModal, { slotTime: modalTimeDraft })
+                        handleAdjustBookingTime(selectedBookingModal, {
+                          slotTime: modalTimeDraft || selectedBookingModal.slot_time,
+                          bookingDate: modalDateDraft || selectedBookingModal.booking_date,
+                        })
                       }
                       className="px-3 py-1.5 rounded-xl bg-[#6C3BF5] text-white text-xs font-extrabold"
                     >
-                      Set
+                      Save
                     </button>
                   )}
                 </div>

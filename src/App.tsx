@@ -84,8 +84,9 @@ export default function App() {
 
   const seenOwnerNotifIdsRef = useRef<Set<string>>(new Set());
   const ownerNotifInitRef = useRef<boolean>(false);
-  const seenStaffBookingIdsRef = useRef<Set<string>>(new Set());
+  const seenStaffNotifIdsRef = useRef<Set<string>>(new Set());
   const staffNotifInitRef = useRef<boolean>(false);
+  const lastAuthScopeRef = useRef<string>('');
 
   const notify = useCallback((type: 'success' | 'error', message: string) => {
     setToast({ type, message });
@@ -260,58 +261,73 @@ export default function App() {
     };
   }, [fetchBootstrapData, phoneOfflineMode]);
 
-  // Instant Owner / Reception notification sound on new customer booking or registration
-  const ownerNotifications = (data?.notifications || []).filter(
-    (n) => n.recipient_role === 'OWNER'
-  );
-  useEffect(() => {
-    if (!data) return;
-    if (!ownerNotifInitRef.current) {
-      ownerNotifications.forEach((n) => seenOwnerNotifIdsRef.current.add(n.id));
-      ownerNotifInitRef.current = true;
-      return;
-    }
-    for (const n of ownerNotifications) {
-      if (!seenOwnerNotifIdsRef.current.has(n.id)) {
-        seenOwnerNotifIdsRef.current.add(n.id);
-        if (
-          !n.is_read &&
-          (role === 'MALIK' || role === 'RECEPTION') &&
-          (ownerUnlocked || receptionUnlocked)
-        ) {
-          playAlertChime('owner', { repeatCount: 3, vibrate: true });
-          notify('success', `${n.title}: ${n.message}`);
-          sendNativeNotification(`${data.salon.name} — ${n.title}`, n.message);
-        }
-      }
-    }
-  }, [data, ownerNotifications, role, ownerUnlocked, receptionUnlocked, notify]);
+  // Reset seen notification caches cleanly whenever auth session or portal role changes
+  const authScopeKey = `${role}:${ownerUnlocked}:${receptionUnlocked}:${staffUnlocked}:${loggedInStaffId || ''}:${data?.authRole || 'NONE'}`;
 
-  // Instant Staff alert sound + notification when a new booking arrives for their chair
+  // Instant Owner / Reception / Staff live notifications (fresh <= 2 min only; zero historical backlog flood!)
   useEffect(() => {
     if (!data) return;
-    const todayStr = getLocalTodayStr();
-    const todayWaiting = data.bookings.filter(
-      (b) => b.booking_date === todayStr && b.status === 'WAITING'
-    );
-    if (!staffNotifInitRef.current) {
-      todayWaiting.forEach((b) => seenStaffBookingIdsRef.current.add(b.id));
-      staffNotifInitRef.current = true;
-      return;
+    if (lastAuthScopeRef.current !== authScopeKey) {
+      lastAuthScopeRef.current = authScopeKey;
+      seenOwnerNotifIdsRef.current.clear();
+      ownerNotifInitRef.current = false;
+      seenStaffNotifIdsRef.current.clear();
+      staffNotifInitRef.current = false;
     }
-    for (const b of todayWaiting) {
-      if (!seenStaffBookingIdsRef.current.has(b.id)) {
-        seenStaffBookingIdsRef.current.add(b.id);
-        const matchesStaff = ownerUnlocked || !loggedInStaffId || b.barber_id === loggedInStaffId;
-        if (role === 'STAFF' && (staffUnlocked || ownerUnlocked) && matchesStaff) {
-          const msg = `Token #${b.token_number} · ${b.customer_name} (${b.services?.map((s) => s.service_name).join(' + ') || 'Service'})`;
-          playAlertChime('owner', { repeatCount: 3, vibrate: true });
-          notify('success', `Nayi Booking: ${msg}`);
-          sendNativeNotification(`${data.salon.name} — Nayi Booking!`, msg);
+
+    const isFreshNotif = (createdAt: string) => {
+      const ts = new Date(createdAt).getTime();
+      return !Number.isNaN(ts) && Math.abs(Date.now() - ts) <= 120_000;
+    };
+    const isUselessLegacy = (title: string, message: string) => {
+      const txt = `${title} ${message}`.toLowerCase();
+      return txt.includes('naya customer register') || txt.includes('account banaya hai');
+    };
+
+    const ownerFeed = (data.notifications || []).filter(
+      (n) =>
+        (n.recipient_role === 'OWNER' || n.recipient_role === 'RECEPTION') &&
+        !isUselessLegacy(n.title, n.message)
+    );
+    if ((role === 'MALIK' || role === 'RECEPTION') && (ownerUnlocked || receptionUnlocked)) {
+      if (!ownerNotifInitRef.current) {
+        ownerFeed.forEach((n) => seenOwnerNotifIdsRef.current.add(n.id));
+        ownerNotifInitRef.current = true;
+      } else {
+        for (const n of ownerFeed) {
+          if (!seenOwnerNotifIdsRef.current.has(n.id)) {
+            seenOwnerNotifIdsRef.current.add(n.id);
+            if (!n.is_read && isFreshNotif(n.created_at)) {
+              playAlertChime('owner', { repeatCount: 2, vibrate: true });
+              notify('success', `${n.title}: ${n.message}`);
+              sendNativeNotification(n.title, n.message, n.id);
+            }
+          }
         }
       }
     }
-  }, [data, role, staffUnlocked, ownerUnlocked, loggedInStaffId, notify]);
+
+    const staffFeed = (data.notifications || []).filter(
+      (n) => n.recipient_role === 'STAFF' && !isUselessLegacy(n.title, n.message)
+    );
+    if (role === 'STAFF' && (staffUnlocked || ownerUnlocked)) {
+      if (!staffNotifInitRef.current) {
+        staffFeed.forEach((n) => seenStaffNotifIdsRef.current.add(n.id));
+        staffNotifInitRef.current = true;
+      } else {
+        for (const n of staffFeed) {
+          if (!seenStaffNotifIdsRef.current.has(n.id)) {
+            seenStaffNotifIdsRef.current.add(n.id);
+            if (!n.is_read && isFreshNotif(n.created_at)) {
+              playAlertChime('owner', { repeatCount: 2, vibrate: true });
+              notify('success', `${n.title}: ${n.message}`);
+              sendNativeNotification(n.title, n.message, n.id);
+            }
+          }
+        }
+      }
+    }
+  }, [data, authScopeKey, role, ownerUnlocked, receptionUnlocked, staffUnlocked, notify]);
 
   const handleSaveOfflineDraft = async (draft: OfflineDraftBill) => {
     await saveOfflineDraftBill(draft);

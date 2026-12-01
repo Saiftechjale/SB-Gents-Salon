@@ -57,11 +57,13 @@ import {
 import { isWeakPin, WEAK_PIN_MSG } from '../lib/pinSecurity';
 import {
   computeBookingQueueEta,
+  formatShortDate,
   formatSlot12h,
   getAvatarColorClass,
   getLocalTodayStr,
   getSingleInitial,
 } from '../lib/salonUiHelpers';
+import { RoleAlertsButton } from './RoleAlertsButton';
 import type { AppPortalRole } from './LoginScreen';
 
 export type MalikTab = 'QUEUE' | 'KAMAI' | 'STAFF' | 'CUSTOMERS' | 'SETTINGS';
@@ -89,6 +91,8 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
   const [commPeriod, setCommPeriod] = useState<'TODAY' | 'WEEK' | 'MONTH'>('TODAY');
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [customTimeMap, setCustomTimeMap] = useState<Record<string, string>>({});
+  const [customDateMap, setCustomDateMap] = useState<Record<string, string>>({});
+  const [queueFilter, setQueueFilter] = useState<'TODAY' | 'UPCOMING'>('TODAY');
   const todayStr = getLocalTodayStr();
 
   useEffect(() => {
@@ -894,19 +898,31 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
 
   const handleAdjustBookingTime = async (
     booking: Booking,
-    opts: { shiftMinutes?: number; slotTime?: string }
+    opts: { shiftMinutes?: number; slotTime?: string; bookingDate?: string }
   ) => {
-    const payload = opts.slotTime
-      ? { slot_time: opts.slotTime }
-      : { shift_minutes: opts.shiftMinutes || 0 };
+    const payload: Record<string, unknown> = {};
+    if (opts.bookingDate && opts.bookingDate !== booking.booking_date) {
+      payload.booking_date = opts.bookingDate;
+    }
+    if (opts.slotTime && opts.slotTime !== booking.slot_time) {
+      payload.slot_time = opts.slotTime;
+    } else if (opts.shiftMinutes) {
+      payload.shift_minutes = opts.shiftMinutes;
+    }
+    if (Object.keys(payload).length === 0) return;
+
     const res = await apiFetch(`/api/bookings/${booking.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    if (!(await handleApiError(res, 'Time update nahi ho paya'))) return;
+    if (!(await handleApiError(res, 'Update nahi ho paya'))) return;
     await onRefresh();
-    if (opts.slotTime) {
+    if (opts.bookingDate && opts.bookingDate !== booking.booking_date && opts.slotTime && opts.slotTime !== booking.slot_time) {
+      notify('success', `${booking.customer_name} ki date ${formatShortDate(opts.bookingDate)} aur time ${formatSlot12h(opts.slotTime)} set ho gaya`);
+    } else if (opts.bookingDate && opts.bookingDate !== booking.booking_date) {
+      notify('success', `${booking.customer_name} ki date ${formatShortDate(opts.bookingDate)} update ho gayi`);
+    } else if (opts.slotTime) {
       notify('success', `${booking.customer_name} ka time ${formatSlot12h(opts.slotTime)} set ho gaya`);
     } else if ((opts.shiftMinutes || 0) > 0) {
       notify('success', `${booking.customer_name} ka time +${opts.shiftMinutes}m badhaya gaya`);
@@ -986,6 +1002,11 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
           </nav>
 
           <div className="flex items-center gap-2">
+            <RoleAlertsButton
+              notifications={data.notifications}
+              targetRole="OWNER"
+              onRefresh={onRefresh}
+            />
             <button
               type="button"
               onClick={() => onSwitchRole('RECEPTION')}
@@ -1026,14 +1047,24 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
         {/* LIVE QUEUE & TIMING CONTROL FOR MALIK */}
         {activeTab === 'QUEUE' && (() => {
           const activeStaffCount = data.staff.filter((s) => s.is_active).length;
-          const orderedToday = [...todayBookings].sort(
-            (a, b) =>
-              (a.slot_time || '').localeCompare(b.slot_time || '') ||
-              a.token_number - b.token_number
-          );
-          const waitingList = orderedToday.filter((b) => b.status === 'WAITING');
-          const runningList = orderedToday.filter((b) => b.status === 'IN_PROGRESS');
-          const doneList = orderedToday.filter((b) => b.status === 'COMPLETED');
+          const orderedQueue = [...data.bookings]
+            .filter((b) =>
+              queueFilter === 'TODAY'
+                ? b.booking_date === todayStr && b.status !== 'CANCELLED'
+                : b.booking_date >= todayStr && b.status !== 'CANCELLED'
+            )
+            .sort(
+              (a, b) =>
+                a.booking_date.localeCompare(b.booking_date) ||
+                (a.slot_time || '').localeCompare(b.slot_time || '') ||
+                a.token_number - b.token_number
+            );
+          const waitingList = orderedQueue.filter((b) => b.status === 'WAITING');
+          const runningList = orderedQueue.filter((b) => b.status === 'IN_PROGRESS');
+          const doneList = orderedQueue.filter((b) => b.status === 'COMPLETED');
+          const upcomingCount = data.bookings.filter(
+            (b) => b.booking_date > todayStr && b.status !== 'CANCELLED'
+          ).length;
 
           return (
             <div className="space-y-4 max-w-2xl mx-auto">
@@ -1043,7 +1074,7 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
                     Live Queue &amp; Time
                   </h1>
                   <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                    Kiska number kab aayega dekhein aur time ghatayein ya badhayein
+                    Time aur Date ghatayein ya badhayein — customer ko turant alert milega
                   </p>
                 </div>
                 <button
@@ -1052,6 +1083,31 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
                   className="px-3.5 py-2 rounded-xl bg-[#6C3BF5] text-white text-xs font-extrabold whitespace-nowrap shrink-0"
                 >
                   + Walk-in / Bill
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setQueueFilter('TODAY')}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition-colors ${
+                    queueFilter === 'TODAY'
+                      ? 'bg-[#6C3BF5] text-white'
+                      : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Aaj ({todayBookings.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQueueFilter('UPCOMING')}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition-colors ${
+                    queueFilter === 'UPCOMING'
+                      ? 'bg-[#6C3BF5] text-white'
+                      : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Aaj + Aage ({todayBookings.length + upcomingCount})
                 </button>
               </div>
 
@@ -1076,15 +1132,19 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
                 </div>
               </div>
 
-              {orderedToday.length === 0 ? (
+              {orderedQueue.length === 0 ? (
                 <div className="sb-card p-6 text-center text-sm text-slate-500">
-                  Aaj abhi koi live booking nahi hai.
+                  Abhi koi live booking nahi hai.
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  {orderedToday.map((b) => {
+                  {orderedQueue.map((b) => {
                     const eta = computeBookingQueueEta(b, data.bookings, activeStaffCount, nowTick);
                     const timeDraft = customTimeMap[b.id] ?? b.slot_time;
+                    const dateDraft = customDateMap[b.id] ?? b.booking_date;
+                    const hasDateTimeDiff =
+                      (dateDraft && dateDraft !== b.booking_date) ||
+                      (timeDraft && timeDraft !== b.slot_time);
                     return (
                       <div
                         key={b.id}
@@ -1107,7 +1167,7 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
                             </div>
                             <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
                               {b.services?.map((s) => s.service_name).join(' + ') || 'Service'} ·{' '}
-                              {b.barber_name.split(' ')[0]} · Slot {formatSlot12h(b.slot_time)}
+                              {b.barber_name.split(' ')[0]} · {formatShortDate(b.booking_date)} · {formatSlot12h(b.slot_time)}
                             </div>
                           </div>
 
@@ -1130,7 +1190,7 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
 
                         {b.status !== 'COMPLETED' && (
                           <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
-                            {/* Timing decrease / increase / custom time controls */}
+                            {/* Timing & Date decrease / increase / custom controls */}
                             <div className="flex items-center gap-1 flex-wrap">
                               {[-10, -5, 5, 10].map((mins) => (
                                 <button
@@ -1147,6 +1207,14 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
                                 </button>
                               ))}
                               <input
+                                type="date"
+                                value={dateDraft}
+                                onChange={(e) =>
+                                  setCustomDateMap((prev) => ({ ...prev, [b.id]: e.target.value }))
+                                }
+                                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-[#F8F7FC] dark:bg-slate-950 px-2 py-1 text-[11px] font-bold tabular-nums"
+                              />
+                              <input
                                 type="time"
                                 value={timeDraft}
                                 onChange={(e) =>
@@ -1154,13 +1222,18 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
                                 }
                                 className="rounded-lg border border-slate-200 dark:border-slate-700 bg-[#F8F7FC] dark:bg-slate-950 px-2 py-1 text-[11px] font-bold tabular-nums"
                               />
-                              {timeDraft && timeDraft !== b.slot_time && (
+                              {hasDateTimeDiff && (
                                 <button
                                   type="button"
-                                  onClick={() => handleAdjustBookingTime(b, { slotTime: timeDraft })}
-                                  className="px-2 py-1 rounded-lg bg-[#6C3BF5] text-white text-[11px] font-extrabold"
+                                  onClick={() =>
+                                    handleAdjustBookingTime(b, {
+                                      slotTime: timeDraft,
+                                      bookingDate: dateDraft,
+                                    })
+                                  }
+                                  className="px-2.5 py-1 rounded-lg bg-[#6C3BF5] text-white text-[11px] font-extrabold"
                                 >
-                                  Set
+                                  Save
                                 </button>
                               )}
                             </div>

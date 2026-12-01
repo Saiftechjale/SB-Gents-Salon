@@ -90,7 +90,7 @@ export async function requestNotificationPermission(): Promise<void> {
   }
 }
 
-export function sendNativeNotification(title: string, body: string): void {
+export function sendNativeNotification(title: string, body: string, tag?: string): void {
   if (typeof window === 'undefined') return;
 
   // 1. Try Capacitor Android LocalNotifications plugin if bundled in APK
@@ -134,16 +134,22 @@ export function sendNativeNotification(title: string, body: string): void {
   // 2. Fallback / Desktop & PWA Notification
   if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
     try {
+      const notifOpts: NotificationOptions = {
+        body,
+        icon: '/pwa-192x192.png',
+        badge: '/pwa-192x192.png',
+        ...(tag ? { tag } : {}),
+      };
       if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
         void navigator.serviceWorker.getRegistration().then((reg) => {
           if (reg && typeof reg.showNotification === 'function') {
-            return reg.showNotification(title, { body });
+            return reg.showNotification(title, notifOpts);
           }
-          new Notification(title, { body });
+          new Notification(title, notifOpts);
           return undefined;
         });
       } else {
-        new Notification(title, { body });
+        new Notification(title, notifOpts);
       }
     } catch {
       // Ignore restricted iframe / WebView notification errors

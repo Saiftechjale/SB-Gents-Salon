@@ -4,6 +4,7 @@ const API_BASE_KEY = 'sb_api_base_url';
 const LOCAL_MODE_KEY = 'sb_local_mode';
 export const DEFAULT_LIVE_API_URL = 'https://sb-gents-salon.onrender.com';
 
+const BOOKING_TOKENS_KEY = 'sb_booking_tokens';
 let inMemoryAuthToken: string | null = null;
 let detectedStaticHostFallback = false;
 
@@ -13,6 +14,34 @@ export function setAuthToken(token: string | null): void {
 
 export function getAuthToken(): string | null {
   return inMemoryAuthToken;
+}
+
+export function addCustomerBookingToken(token: string | undefined | null): void {
+  if (typeof window === 'undefined' || !token || !token.trim()) return;
+  const clean = token.trim();
+  try {
+    const raw = localStorage.getItem(BOOKING_TOKENS_KEY);
+    const list: string[] = raw ? JSON.parse(raw) : [];
+    const next = [clean, ...list.filter((t) => t !== clean)].slice(0, 10);
+    localStorage.setItem(BOOKING_TOKENS_KEY, JSON.stringify(next));
+  } catch {
+    localStorage.setItem(BOOKING_TOKENS_KEY, JSON.stringify([clean]));
+  }
+}
+
+export function getCustomerBookingTokensHeader(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const raw = localStorage.getItem(BOOKING_TOKENS_KEY);
+    const list: unknown = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(list)) return '';
+    return list
+      .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      .slice(0, 10)
+      .join(',');
+  } catch {
+    return '';
+  }
 }
 
 export function normalizeBaseUrl(raw: string): string {
@@ -109,6 +138,12 @@ export async function apiFetch(
   const mergedHeaders = new Headers(init?.headers || {});
   if (inMemoryAuthToken && !mergedHeaders.has('Authorization')) {
     mergedHeaders.set('Authorization', `Bearer ${inMemoryAuthToken}`);
+  }
+  if (!inMemoryAuthToken && !mergedHeaders.has('X-Booking-Tokens')) {
+    const bookingTokens = getCustomerBookingTokensHeader();
+    if (bookingTokens) {
+      mergedHeaders.set('X-Booking-Tokens', bookingTokens);
+    }
   }
   const nextInit = { ...init, headers: mergedHeaders };
 

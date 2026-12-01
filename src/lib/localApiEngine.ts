@@ -778,6 +778,23 @@ export async function handleLocalApiRequest(path: string, init?: RequestInit): P
       return jsonResponse({ error: 'Name, 10-digit phone, and at least one service are required.' }, 400);
     }
 
+    if ((body.booking_type || 'ONLINE') === 'ONLINE') {
+      const existingActive = state.bookings.find(
+        (b) =>
+          b.booking_date === bookingDate &&
+          b.customer_phone.replace(/\D/g, '').slice(-10) === cleanPhone &&
+          (b.status === 'WAITING' || b.status === 'IN_PROGRESS')
+      );
+      if (existingActive) {
+        return jsonResponse(
+          {
+            error: `Aapka Token #${existingActive.token_number} (${formatTime12h(existingActive.slot_time)}) pehle se active hai. Naya slot book karne ke liye pehle purana slot cancel karein.`,
+          },
+          409
+        );
+      }
+    }
+
     let customer = state.customers.find((c) => c.phone.replace(/\D/g, '').slice(-10) === cleanPhone);
     if (!customer) {
       customer = {
@@ -879,12 +896,23 @@ export async function handleLocalApiRequest(path: string, init?: RequestInit): P
     state.bookings.push(newBooking);
 
     const slotLabel12h = formatTime12h(slotTime);
+    const servicesShort = chosenServices.map((s) => s.name).join(' + ');
     const ownerNotif: NotificationItem = {
       id: makeUuid(),
       salon_id: state.salon.id,
       recipient_role: 'OWNER',
-      title: `New Booking · Token #${tokenNumber}`,
-      message: `${cleanName} (${cleanPhone}) booked ${chosenServices.map((s) => s.name).join(', ')} with ${barber.name} on ${bookingDate} at ${slotLabel12h}.`,
+      title: `${(body.booking_type || 'ONLINE') === 'WALK_IN' ? 'Naya Walk-in' : 'Nayi Booking'} · #${tokenNumber}`,
+      message: `${cleanName} (${cleanPhone}) · ${servicesShort} · ${barber.name} · ${bookingDate}, ${slotLabel12h}`,
+      is_read: false,
+      created_at: now,
+    };
+    const staffNotif: NotificationItem = {
+      id: makeUuid(),
+      salon_id: state.salon.id,
+      recipient_role: 'STAFF',
+      recipient_phone: barber.phone,
+      title: `Aapki Nayi Booking · #${tokenNumber}`,
+      message: `${cleanName} · ${servicesShort} · ${bookingDate}, ${slotLabel12h}`,
       is_read: false,
       created_at: now,
     };
@@ -893,12 +921,12 @@ export async function handleLocalApiRequest(path: string, init?: RequestInit): P
       salon_id: state.salon.id,
       recipient_role: 'CUSTOMER',
       recipient_phone: cleanPhone,
-      title: `बुकिंग पक्की · टोकन #${tokenNumber}`,
-      message: `${barber.name} के साथ ${bookingDate} को ${slotLabel12h} पर आपकी सीट बुक हो गई है। लाइव नंबर यहीं दिखेगा।`,
+      title: `Slot Book Ho Gaya · #${tokenNumber}`,
+      message: `${bookingDate}, ${slotLabel12h} · ${barber.name} (${servicesShort}) · ₹${totalAmount}`,
       is_read: false,
       created_at: now,
     };
-    state.notifications.unshift(ownerNotif, customerNotif);
+    state.notifications.unshift(ownerNotif, staffNotif, customerNotif);
     await cacheSalonStateLocally(state);
 
     return jsonResponse({ booking: newBooking }, 201);

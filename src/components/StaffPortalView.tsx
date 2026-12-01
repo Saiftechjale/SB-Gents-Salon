@@ -33,6 +33,7 @@ import {
   getInitials,
   getLocalTodayStr,
 } from '../lib/salonUiHelpers';
+import { RoleAlertsButton } from './RoleAlertsButton';
 
 export type StaffTab = 'AAJ' | 'HISTORY' | 'KAMAI' | 'PROFILE';
 
@@ -304,23 +305,31 @@ export const StaffPortalView: React.FC<StaffPortalViewProps> = ({
             ))}
           </nav>
 
-          {lockedStaffId ? (
-            <span className="px-3 py-1.5 rounded-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[11px] font-bold text-[#141028] dark:text-white shadow-sm">
-              {currentStaff.name.split(' ')[0]} · Chair {currentStaffIndex + 1}
-            </span>
-          ) : (
-            <select
-              value={currentStaff.id}
-              onChange={(e) => setSelectedStaffId(e.target.value)}
-              className="px-3 py-1.5 rounded-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[11px] font-bold text-[#141028] dark:text-white shadow-sm focus:outline-none"
-            >
-              {staffList.map((st, idx) => (
-                <option key={st.id} value={st.id}>
-                  {st.name.split(' ')[0]} · Chair {idx + 1}
-                </option>
-              ))}
-            </select>
-          )}
+          <div className="flex items-center gap-2">
+            <RoleAlertsButton
+              notifications={data.notifications}
+              targetRole="STAFF"
+              staffPhone={currentStaff.phone}
+              onRefresh={onRefresh}
+            />
+            {lockedStaffId ? (
+              <span className="px-3 py-1.5 rounded-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[11px] font-bold text-[#141028] dark:text-white shadow-sm">
+                {currentStaff.name.split(' ')[0]} · Chair {currentStaffIndex + 1}
+              </span>
+            ) : (
+              <select
+                value={currentStaff.id}
+                onChange={(e) => setSelectedStaffId(e.target.value)}
+                className="px-3 py-1.5 rounded-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[11px] font-bold text-[#141028] dark:text-white shadow-sm focus:outline-none"
+              >
+                {staffList.map((st, idx) => (
+                  <option key={st.id} value={st.id}>
+                    {st.name.split(' ')[0]} · Chair {idx + 1}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
         </div>
       </header>
 
