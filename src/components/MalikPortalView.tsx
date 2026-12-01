@@ -71,10 +71,11 @@ export type MalikTab = 'QUEUE' | 'KAMAI' | 'STAFF' | 'CUSTOMERS' | 'SETTINGS';
 interface MalikPortalViewProps {
   data: SalonBootstrapData;
   onRefresh: () => Promise<void>;
-  notify: (type: 'success' | 'error', message: string) => void;
+  notify: (type: 'success' | 'error', message: string, title?: string) => void;
   onSwitchRole: (role: AppPortalRole) => void;
   onOpenLogin: () => void;
   onLogout?: () => void;
+  onHandoverReset?: () => Promise<void>;
   onServerUrlUpdated?: () => Promise<void>;
 }
 
@@ -85,6 +86,7 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
   onSwitchRole,
   onOpenLogin,
   onLogout,
+  onHandoverReset,
   onServerUrlUpdated,
 }) => {
   const [activeTab, setActiveTab] = useState<MalikTab>('QUEUE');
@@ -310,6 +312,10 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
   const [generatedRecoveryCode, setGeneratedRecoveryCode] = useState<string>('');
   const [recoveryCopied, setRecoveryCopied] = useState<boolean>(false);
   const [generatingRecovery, setGeneratingRecovery] = useState<boolean>(false);
+  const [showHandoverResetBox, setShowHandoverResetBox] = useState<boolean>(false);
+  const [handoverCurrentPin, setHandoverCurrentPin] = useState<string>('');
+  const [handoverKeepCatalog, setHandoverKeepCatalog] = useState<boolean>(true);
+  const [handoverResetting, setHandoverResetting] = useState<boolean>(false);
   const [serverUrlDraft, setServerUrlDraft] = useState(() => getApiBaseUrl());
 
   useEffect(() => {
@@ -817,6 +823,37 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
       notify('error', String(e));
     } finally {
       setGeneratingRecovery(false);
+    }
+  };
+
+  const handleHandoverReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanPin = handoverCurrentPin.trim();
+    if (!/^\d{4,6}$/.test(cleanPin)) {
+      notify('error', 'Confirm karne ke liye apna current Malik PIN daalein');
+      return;
+    }
+    setHandoverResetting(true);
+    try {
+      const res = await apiFetch('/api/auth/owner/handover-reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentPin: cleanPin,
+          confirmReset: true,
+          keepServicesAndSlots: handoverKeepCatalog,
+        }),
+      });
+      if (!(await handleApiError(res, 'Fresh reset nahi ho paya'))) return;
+      setHandoverCurrentPin('');
+      setShowHandoverResetBox(false);
+      if (onHandoverReset) {
+        await onHandoverReset();
+      } else {
+        await onRefresh();
+      }
+    } finally {
+      setHandoverResetting(false);
     }
   };
 
@@ -2797,6 +2834,60 @@ export const MalikPortalView: React.FC<MalikPortalViewProps> = ({
                       Yeh code dobara nahi dikhega. Agar Malik mobile number ya PIN bhul jaye to Login screen par isse naya mobile + PIN set ho jayega.
                     </p>
                   </div>
+                )}
+              </div>
+
+              {/* Client Sale / Fresh Buyer Handover Reset */}
+              <div className="rounded-2xl bg-rose-50/70 dark:bg-rose-950/20 border border-rose-200/80 dark:border-rose-900/60 p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-extrabold text-rose-800 dark:text-rose-200">
+                      Client Sale / Naye Malik Fresh Setup Reset
+                    </div>
+                    <div className="text-[11px] text-rose-700/80 dark:text-rose-300/80 leading-snug mt-0.5">
+                      App kisi client ko sell karte samay apna mobile number, PIN aur test data clean karein — naye buyer ko seedhe unka Fresh Setup screen dikhega (koi purana number/1234 PIN nahi).
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowHandoverResetBox((v) => !v)}
+                    className="px-3 py-2 rounded-xl bg-rose-600 text-white text-[11px] font-extrabold shrink-0 min-h-[38px]"
+                  >
+                    {showHandoverResetBox ? 'Band Karein' : 'Fresh Reset'}
+                  </button>
+                </div>
+
+                {showHandoverResetBox && (
+                  <form onSubmit={handleHandoverReset} className="space-y-2.5 pt-1 border-t border-rose-200/70 dark:border-rose-900/60">
+                    <label className="flex items-center gap-2 text-[11px] font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={handoverKeepCatalog}
+                        onChange={(e) => setHandoverKeepCatalog(e.target.checked)}
+                        className="rounded border-slate-300 text-[#6C3BF5]"
+                      />
+                      <span>Default Services &amp; Time Slots rehne dein (sirf test bookings/customers/number/PIN hatein)</span>
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={6}
+                        required
+                        value={handoverCurrentPin}
+                        onChange={(e) => setHandoverCurrentPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="Current Malik PIN daalein"
+                        className="flex-1 rounded-xl border border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-bold tabular-nums"
+                      />
+                      <button
+                        type="submit"
+                        disabled={handoverResetting}
+                        className="px-3.5 py-2 rounded-xl bg-rose-700 text-white text-xs font-extrabold shrink-0 min-h-[40px]"
+                      >
+                        {handoverResetting ? 'Resetting...' : 'Wipe & Unlock Setup'}
+                      </button>
+                    </div>
+                  </form>
                 )}
               </div>
             </div>

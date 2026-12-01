@@ -79,7 +79,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [custResetCode, setCustResetCode] = useState<string>('');
 
   // First-time Malik setup & recovery fields
-  const [setupSalonName, setSetupSalonName] = useState<string>(salonName || 'My Salon');
+  const [setupSalonName, setSetupSalonName] = useState<string>(() =>
+    salonName && salonName !== 'My Salon' ? salonName : ''
+  );
   const [setupOwnerName, setSetupOwnerName] = useState<string>('');
   const [ownerRecoveryCodeInput, setOwnerRecoveryCodeInput] = useState<string>('');
   const [pendingRecoveryModal, setPendingRecoveryModal] = useState<{
@@ -552,6 +554,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         {/* First-time Owner Setup Fields */}
         {isOwnerSetupView && (
           <div className="space-y-3">
+            <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 px-3.5 py-2.5 text-[11px] font-bold text-emerald-800 dark:text-emerald-200 text-center leading-relaxed">
+              Fresh Salon Setup · Koi purana developer number ya default PIN nahi — apna khud ka Salon Name, Mobile Number aur Secret PIN banayein.
+            </div>
             <div className="space-y-1.5">
               <label className="block text-[11px] font-bold tracking-wider text-slate-500 uppercase">
                 SALON KA NAAM

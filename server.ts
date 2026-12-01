@@ -5,8 +5,12 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
+import { createRequire } from 'node:module';
 import { createClient } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
+
+const require = createRequire(import.meta.url);
+const webpush = require('web-push') as typeof import('web-push');
 import type {
   Salon,
   SalonSettings,
@@ -95,12 +99,30 @@ interface LoginLockRecord {
   lockLevel?: number;
 }
 
+interface PushSubscriptionRecord {
+  id: string;
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  role: UserRole;
+  staffId: string | null;
+  phone: string;
+  updatedAt: string;
+}
+
 interface SecurityPinsStore {
   ownerClaimed: boolean;
   isDefaultOwnerPin?: boolean;
   ownerPinHash: string;
   ownerRecoveryHash?: string;
   bookingSecret?: string;
+  vapidKeys?: {
+    publicKey: string;
+    privateKey: string;
+  };
+  pushSubscriptions?: Record<string, PushSubscriptionRecord>;
   staffPinHashes: Record<string, string>;
   receptionPinHashes: Record<string, string>;
   customerPinHashes: Record<string, string>;
@@ -493,6 +515,7 @@ if (!db.securityPins.receptionPinHashes) db.securityPins.receptionPinHashes = {}
 if (!db.securityPins.customerPinHashes) db.securityPins.customerPinHashes = {};
 if (!db.securityPins.customerResetCodes) db.securityPins.customerResetCodes = {};
 if (!db.securityPins.loginLocks) db.securityPins.loginLocks = {};
+if (!db.securityPins.pushSubscriptions) db.securityPins.pushSubscriptions = {};
 if (!db.securityPins.bookingSecret) {
   db.securityPins.bookingSecret = crypto.randomBytes(32).toString('hex');
 }
@@ -531,6 +554,31 @@ function saveDatabase(): void {
   }
   fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), 'utf-8');
 }
+
+function ensureWebPushConfigured(): { publicKey: string; privateKey: string } {
+  const envPublic = (process.env.VAPID_PUBLIC_KEY || '').trim();
+  const envPrivate = (process.env.VAPID_PRIVATE_KEY || '').trim();
+  if (envPublic && envPrivate) {
+    webpush.setVapidDetails('mailto:alerts@sbgentssalon.app', envPublic, envPrivate);
+    return { publicKey: envPublic, privateKey: envPrivate };
+  }
+  if (!db.securityPins.vapidKeys?.publicKey || !db.securityPins.vapidKeys?.privateKey) {
+    const generated = webpush.generateVAPIDKeys();
+    db.securityPins.vapidKeys = {
+      publicKey: generated.publicKey,
+      privateKey: generated.privateKey,
+    };
+    saveDatabase();
+  }
+  webpush.setVapidDetails(
+    'mailto:alerts@sbgentssalon.app',
+    db.securityPins.vapidKeys.publicKey,
+    db.securityPins.vapidKeys.privateKey
+  );
+  return db.securityPins.vapidKeys;
+}
+
+ensureWebPushConfigured();
 saveDatabase();
 
 const OPTIONAL_SCHEMA_COLUMNS = [
@@ -615,6 +663,70 @@ function broadcastRealtimeUpdate(eventType: string) {
     } catch {
       sseClients.delete(client);
     }
+  }
+}
+
+async function dispatchWebPushForNotifications(items: NotificationItem[]): Promise<void> {
+  if (!items || items.length === 0) return;
+  const subsMap = db.securityPins.pushSubscriptions || {};
+  const allSubs = Object.values(subsMap);
+  if (allSubs.length === 0) return;
+
+  ensureWebPushConfigured();
+  let removedAny = false;
+
+  for (const n of items) {
+    if (isLegacyAccountNotif(n)) continue;
+    const targetPhone10 = normalizePhone10(n.recipient_phone);
+    const matchingSubs = allSubs.filter((sub) => {
+      if (n.recipient_role === 'OWNER' || n.recipient_role === 'RECEPTION') {
+        return sub.role === 'OWNER' || sub.role === 'RECEPTION';
+      }
+      if (n.recipient_role === 'STAFF') {
+        if (sub.role !== 'STAFF') return false;
+        return !targetPhone10 || !sub.phone || sub.phone === targetPhone10;
+      }
+      if (n.recipient_role === 'CUSTOMER') {
+        return sub.role === 'CUSTOMER' && targetPhone10.length === 10 && sub.phone === targetPhone10;
+      }
+      return false;
+    });
+
+    for (const sub of matchingSubs) {
+      const clickUrl =
+        sub.role === 'OWNER'
+          ? '/?portal=malik'
+          : sub.role === 'RECEPTION'
+          ? '/?portal=reception'
+          : sub.role === 'STAFF'
+          ? '/?portal=staff'
+          : '/';
+      try {
+        await webpush.sendNotification(
+          { endpoint: sub.endpoint, keys: sub.keys },
+          JSON.stringify({
+            title: n.title,
+            body: n.message,
+            tag: n.id,
+            url: clickUrl,
+            icon: '/app-icon.png',
+          }),
+          { TTL: 3600, urgency: 'high' }
+        );
+      } catch (err: unknown) {
+        const statusCode = (err as { statusCode?: number })?.statusCode;
+        if (statusCode === 404 || statusCode === 410) {
+          delete subsMap[sub.id];
+          removedAny = true;
+        }
+      }
+    }
+  }
+
+  if (removedAny) {
+    db.securityPins.pushSubscriptions = subsMap;
+    saveDatabase();
+    void syncAuthStateToSupabase();
   }
 }
 
@@ -1004,7 +1116,7 @@ async function hydrateOrSeedSupabaseOnStartup(): Promise<void> {
           if (!db.settings.app_logo_data && typeof br.app_logo_data === 'string') db.settings.app_logo_data = br.app_logo_data;
           if (!db.settings.custom_domain && typeof br.custom_domain === 'string') db.settings.custom_domain = br.custom_domain;
         }
-        if (row.security_pins && row.security_pins.ownerPinHash) {
+        if (row.security_pins) {
           const cleanPins = { ...row.security_pins };
           delete cleanPins.__offers;
           delete cleanPins.__branding;
@@ -1012,7 +1124,8 @@ async function hydrateOrSeedSupabaseOnStartup(): Promise<void> {
             ...db.securityPins,
             ...cleanPins,
           };
-          hydratedAuth = true;
+          if (!db.securityPins.pushSubscriptions) db.securityPins.pushSubscriptions = {};
+          hydratedAuth = Boolean(row.security_pins.ownerPinHash || row.security_pins.ownerClaimed === false);
         }
       }
     } catch {
@@ -1021,8 +1134,8 @@ async function hydrateOrSeedSupabaseOnStartup(): Promise<void> {
 
     // Keep fresh commercial setup unlocked when still on unclaimed placeholder number,
     // while preserving continuity for claimed existing salons whose local replica reset.
-    if (!hydratedAuth && !db.securityPins.ownerPinHash) {
-      if (normalizePhone10(db.salon.phone) === '9876543210') {
+    if (!db.securityPins.ownerPinHash) {
+      if (normalizePhone10(db.salon.phone) === '9876543210' || !hydratedAuth) {
         db.securityPins.ownerClaimed = false;
         db.securityPins.isDefaultOwnerPin = false;
       } else {
@@ -1030,10 +1143,11 @@ async function hydrateOrSeedSupabaseOnStartup(): Promise<void> {
         db.securityPins.ownerPinHash = hashPin('1234');
         db.securityPins.isDefaultOwnerPin = true;
       }
-    } else if (db.securityPins.ownerPinHash) {
+    } else {
       db.securityPins.ownerClaimed = true;
     }
 
+    ensureWebPushConfigured();
     saveDatabase();
     console.log(`[Supabase Startup] Hydrated live data from Supabase (${db.salon.name}).`);
   } catch (err) {
@@ -1211,9 +1325,98 @@ async function startServer() {
     res.json(buildDynamicWebManifest());
   });
 
-  // Lightweight health check for uptime monitors (keeps server awake with minimal bandwidth)
+  // Lightweight health check & instant Web Push public key
   app.get('/api/health', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, status: 'active' });
+  });
+
+  app.get('/api/push/public-key', (_req: Request, res: Response) => {
+    const keys = ensureWebPushConfigured();
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.json({ publicKey: keys.publicKey });
+  });
+
+  app.post('/api/push/subscribe', async (req: Request, res: Response) => {
+    const sub = req.body?.subscription as
+      | { endpoint?: string; keys?: { p256dh?: string; auth?: string } }
+      | undefined;
+    const endpoint = String(sub?.endpoint || '').trim();
+    const p256dh = String(sub?.keys?.p256dh || '').trim();
+    const authKey = String(sub?.keys?.auth || '').trim();
+
+    if (!endpoint.startsWith('https://') || !p256dh || !authKey) {
+      res.status(400).json({ error: 'Valid push subscription object zaroori hai.' });
+      return;
+    }
+    try {
+      const parsedUrl = new URL(endpoint);
+      const h = parsedUrl.hostname.toLowerCase();
+      if (
+        h === 'localhost' ||
+        h === '127.0.0.1' ||
+        h === '169.254.169.254' ||
+        h.startsWith('10.') ||
+        h.startsWith('192.168.') ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(h)
+      ) {
+        res.status(400).json({ error: 'Invalid push endpoint.' });
+        return;
+      }
+    } catch {
+      res.status(400).json({ error: 'Invalid push endpoint URL.' });
+      return;
+    }
+
+    const session = verifyPortalToken(req);
+    const verifiedClient = extractVerifiedCustomerBookings(req);
+    const requestedPhone = normalizePhone10(req.body?.phone);
+
+    let subRole: UserRole;
+    let subStaffId: string | null = null;
+    let subPhone = '';
+
+    if (session) {
+      subRole = session.role;
+      subStaffId = session.staffId;
+      subPhone = normalizePhone10(session.phone);
+    } else if (verifiedClient.phones.size > 0) {
+      subRole = 'CUSTOMER';
+      subPhone = verifiedClient.phones.has(requestedPhone)
+        ? requestedPhone
+        : Array.from(verifiedClient.phones)[0] || '';
+    } else {
+      res.status(401).json({ error: 'Push notifications activate karne ke liye login ya active booking zaroori hai.' });
+      return;
+    }
+
+    const subId = crypto.createHash('sha256').update(endpoint).digest('hex').slice(0, 24);
+    if (!db.securityPins.pushSubscriptions) db.securityPins.pushSubscriptions = {};
+    db.securityPins.pushSubscriptions[subId] = {
+      id: subId,
+      endpoint,
+      keys: { p256dh, auth: authKey },
+      role: subRole,
+      staffId: subStaffId,
+      phone: subPhone,
+      updatedAt: new Date().toISOString(),
+    };
+
+    // Keep subscription table bounded safely
+    const entries = Object.values(db.securityPins.pushSubscriptions).sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt)
+    );
+    if (entries.length > 250) {
+      const trimmed: Record<string, PushSubscriptionRecord> = {};
+      for (const item of entries.slice(0, 250)) {
+        trimmed[item.id] = item;
+      }
+      db.securityPins.pushSubscriptions = trimmed;
+    }
+
+    saveDatabase();
+    void syncAuthStateToSupabase();
+    res.json({ subscribed: true, role: subRole });
   });
 
   // Realtime SSE endpoint
@@ -1285,8 +1488,14 @@ async function startServer() {
 
   // Role-Scoped Zero-Leak Bootstrap Endpoint
   app.get('/api/bootstrap', async (req: Request, res: Response) => {
-    const session = verifyPortalToken(req);
+    const isPublicEdgeRequest = String(req.query.public || '') === '1';
+    const session = isPublicEdgeRequest ? null : verifyPortalToken(req);
     const authRole: UserRole | 'NONE' = session ? session.role : 'NONE';
+    if (isPublicEdgeRequest) {
+      res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+    } else {
+      res.setHeader('Cache-Control', 'no-store');
+    }
 
     const bookingsWithServices: Booking[] = db.bookings.map((b) => ({
       ...b,
@@ -2276,6 +2485,133 @@ async function startServer() {
     });
   });
 
+  // 4B-2. Client Sale / Fresh Buyer Handover Reset (Owner-only + PIN verified)
+  // Wipes developer phone, PIN, branding, and test operational data so buyer starts cleanly on Setup screen
+  app.post('/api/auth/owner/handover-reset', async (req: Request, res: Response) => {
+    const session = requireRoles(req, res, ['OWNER']);
+    if (!session) return;
+
+    const currentPin = String(req.body?.currentPin || '').trim();
+    const confirmReset = req.body?.confirmReset === true;
+    if (!confirmReset) {
+      res.status(400).json({ error: 'Reset confirm karein.' });
+      return;
+    }
+    if (!currentPin || !verifyPinHash(currentPin, db.securityPins.ownerPinHash)) {
+      res.status(401).json({ error: 'Current Malik PIN galat hai. Reset radd kiya gaya.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const today = getTodayDateString();
+    const salonId = db.salon.id;
+    const keepServicesAndSlots = req.body?.keepServicesAndSlots !== false;
+
+    db.salon.name = 'My Salon';
+    db.salon.phone = '9876543210';
+    db.salon.address = 'Shop Address';
+    db.salon.updated_at = now;
+
+    db.settings.upi_id = '';
+    db.settings.upi_merchant_name = 'My Salon';
+    db.settings.hide_staff_login = false;
+    db.settings.customer_apk_url = '';
+    db.settings.app_name = '';
+    db.settings.app_short_name = '';
+    db.settings.app_logo_data = '';
+    db.settings.custom_domain = '';
+    db.settings.owner_availability = 'Available';
+    db.settings.updated_at = now;
+
+    const existingOwner = db.staff.find((s) => s.is_owner);
+    const ownerRow: StaffMember = {
+      id: existingOwner?.id || '22222222-2222-4222-8222-222222222201',
+      salon_id: salonId,
+      name: 'Salon Owner',
+      phone: '9876543210',
+      specialty: 'Master Stylist & Salon Owner',
+      is_owner: true,
+      commission_pct: 100,
+      availability_status: 'Available',
+      is_active: true,
+      joined_date: today,
+      created_at: existingOwner?.created_at || now,
+      updated_at: now,
+    };
+
+    db.staff = [ownerRow];
+    db.receptionAccounts = [];
+    db.customers = [];
+    db.bookings = [];
+    db.bookingServices = [];
+    db.payments = [];
+    db.customerDues = [];
+    db.expenses = [];
+    db.commissions = [];
+    db.attendance = [];
+    db.serviceHistory = [];
+    db.notifications = [];
+    if (!keepServicesAndSlots) {
+      db.offers = createDefaultOffers(salonId, now);
+    }
+
+    const preservedVapid = db.securityPins.vapidKeys;
+    db.securityPins = {
+      ownerClaimed: false,
+      isDefaultOwnerPin: false,
+      ownerPinHash: '',
+      ownerRecoveryHash: '',
+      bookingSecret: crypto.randomBytes(32).toString('hex'),
+      vapidKeys: preservedVapid,
+      pushSubscriptions: {},
+      staffPinHashes: {},
+      receptionPinHashes: {},
+      customerPinHashes: {},
+      customerResetCodes: {},
+      loginLocks: {},
+    };
+
+    saveDatabase();
+
+    if (supabaseAdmin) {
+      const cleanupBySalon = [
+        'notifications',
+        'customer_service_history',
+        'attendance',
+        'commissions',
+        'expenses',
+        'customer_dues',
+        'payments',
+        'bookings',
+        'customers',
+      ];
+      for (const tbl of cleanupBySalon) {
+        try {
+          await supabaseAdmin.from(tbl).delete().eq('salon_id', salonId);
+        } catch {
+          // Ignore optional cleanup mismatch
+        }
+      }
+      try {
+        await supabaseAdmin.from('booking_services').delete().neq('id', '00000000-0000-0000-0000-000000000000');
+      } catch {
+        // Ignore
+      }
+      try {
+        await supabaseAdmin.from('staff').delete().eq('salon_id', salonId).neq('id', ownerRow.id);
+      } catch {
+        // Ignore
+      }
+      await syncTableRowToSupabase('salons', db.salon as unknown as Record<string, unknown>);
+      await syncTableRowToSupabase('salon_settings', db.settings as unknown as Record<string, unknown>, 'salon_id');
+      await syncTableRowToSupabase('staff', ownerRow as unknown as Record<string, unknown>);
+    }
+
+    await syncAuthStateToSupabase();
+    broadcastRealtimeUpdate('HANDOVER_RESET');
+    res.json({ reset: true });
+  });
+
   // 4C. Customer Self-Registration, Login & PIN Management
   app.post('/api/auth/customer/register', async (req: Request, res: Response) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
@@ -3209,6 +3545,7 @@ async function startServer() {
       const fullBooking = { ...newBooking, services: bookingServiceRows };
       const bookingToken = signCustomerBookingToken(newBooking.id, customer.phone);
       broadcastRealtimeUpdate('BOOKING_CREATED');
+      void dispatchWebPushForNotifications(createdNotifs);
       res.status(201).json({ booking: fullBooking, customer, booking_token: bookingToken });
     } finally {
       bookingLock = false;
@@ -3361,6 +3698,7 @@ async function startServer() {
       await syncTableRowToSupabase('notifications', n as unknown as Record<string, unknown>);
     }
     broadcastRealtimeUpdate('BOOKING_STATUS_UPDATED');
+    void dispatchWebPushForNotifications(generatedNotifications);
     res.json({ booking });
   });
 
@@ -3504,6 +3842,7 @@ async function startServer() {
       await syncTableRowToSupabase('notifications', n as unknown as Record<string, unknown>);
     }
     broadcastRealtimeUpdate('BOOKING_RESCHEDULED');
+    void dispatchWebPushForNotifications(updateNotifs);
     res.json({ booking, notification: customerAlert });
   });
 
@@ -4224,7 +4563,7 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
+        hmr: false,
       },
       appType: 'spa',
     });

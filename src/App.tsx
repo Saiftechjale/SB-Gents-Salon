@@ -1,18 +1,27 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, X } from 'lucide-react';
+import { BellRing, CheckCircle2, X } from 'lucide-react';
 import type { OfflineDraftBill, SalonBootstrapData } from './types/salon';
 import { Language } from './lib/i18n';
-import { playAlertChime, requestNotificationPermission, sendNativeNotification } from './lib/alerts';
+import {
+  ensureWebPushSubscribed,
+  playAlertChime,
+  requestNotificationPermission,
+  sendNativeNotification,
+} from './lib/alerts';
 import {
   apiFetch,
   apiUrl,
+  getAuthToken,
+  isCapacitorApp,
   isPhoneOfflineMode,
+  isStaticFrontendHost,
   setAuthToken,
 } from './lib/api';
 import { handleLocalApiRequest } from './lib/localApiEngine';
 import { supabase } from './lib/supabase';
 import {
   cacheSalonStateLocally,
+  clearCachedSalonState,
   getAllOfflineDraftBills,
   getCachedSalonState,
   removeOfflineDraftBill,
@@ -78,7 +87,9 @@ export default function App() {
   const [, setOfflineDrafts] = useState<OfflineDraftBill[]>([]);
 
   const [toast, setToast] = useState<{
+    id: number;
     type: 'success' | 'error';
+    title?: string;
     message: string;
   } | null>(null);
 
@@ -87,12 +98,23 @@ export default function App() {
   const seenStaffNotifIdsRef = useRef<Set<string>>(new Set());
   const staffNotifInitRef = useRef<boolean>(false);
   const lastAuthScopeRef = useRef<string>('');
+  const liveResolvedRef = useRef<boolean>(false);
 
-  const notify = useCallback((type: 'success' | 'error', message: string) => {
-    setToast({ type, message });
+  const notify = useCallback((type: 'success' | 'error', message: string, title?: string) => {
+    const id = Date.now();
+    let parsedTitle = title;
+    let parsedMessage = message;
+    if (!parsedTitle) {
+      const colonIdx = message.indexOf(': ');
+      if (colonIdx > 2 && colonIdx < 48) {
+        parsedTitle = message.slice(0, colonIdx).trim();
+        parsedMessage = message.slice(colonIdx + 2).trim();
+      }
+    }
+    setToast({ id, type, title: parsedTitle, message: parsedMessage });
     setTimeout(() => {
-      setToast((prev) => (prev?.message === message ? null : prev));
-    }, 4000);
+      setToast((prev) => (prev?.id === id ? null : prev));
+    }, 5200);
   }, []);
 
   useEffect(() => {
@@ -133,12 +155,17 @@ export default function App() {
       const res = await apiFetch('/api/bootstrap');
       if (!res.ok) throw new Error('Failed to load salon database');
       const json = (await res.json()) as SalonBootstrapData;
+      liveResolvedRef.current = true;
       setData(json);
+      setLoading(false);
       await cacheSalonStateLocally(json);
     } catch {
       const cached = await getCachedSalonState();
       if (cached) {
-        setData(cached);
+        setData({
+          ...cached,
+          authRole: getAuthToken() ? cached.authRole : 'NONE',
+        });
       } else {
         const localRes = await handleLocalApiRequest('/api/bootstrap');
         if (localRes.ok) {
@@ -189,8 +216,62 @@ export default function App() {
   }, [fetchBootstrapData, loadOfflineDrafts, notify]);
 
   useEffect(() => {
-    fetchBootstrapData();
-    loadOfflineDrafts();
+    let cancelled = false;
+    liveResolvedRef.current = false;
+
+    const bootFast = async () => {
+      // 1. Instant Cache-First UI (<20ms) so returning users never wait 50s for Render cold start
+      const cached = await getCachedSalonState();
+      if (!cancelled && cached && !liveResolvedRef.current) {
+        setData({
+          ...cached,
+          authRole: getAuthToken() ? cached.authRole : 'NONE',
+        });
+        setLoading(false);
+      }
+
+      // 2. If brand-new visitor (no cache), race Cloudflare Edge /fast-bootstrap (2.5s) + local public fallback (2.2s)
+      if (!cached && !isPhoneOfflineMode() && !isCapacitorApp() && isStaticFrontendHost()) {
+        const edgeController = new AbortController();
+        const edgeTimer = setTimeout(() => edgeController.abort(), 2800);
+        fetch('/fast-bootstrap', { signal: edgeController.signal })
+          .then(async (edgeRes) => {
+            if (!edgeRes.ok) return;
+            const ct = edgeRes.headers.get('content-type') || '';
+            if (!ct.includes('application/json')) return;
+            const edgeJson = (await edgeRes.json()) as SalonBootstrapData;
+            if (!cancelled && !liveResolvedRef.current && edgeJson?.salon) {
+              setData(edgeJson);
+              setLoading(false);
+            }
+          })
+          .catch(() => {})
+          .finally(() => clearTimeout(edgeTimer));
+      }
+
+      const coldFallbackTimer = setTimeout(async () => {
+        if (cancelled || liveResolvedRef.current) return;
+        const stillNoData = !(await getCachedSalonState());
+        if (stillNoData && !liveResolvedRef.current) {
+          const localRes = await handleLocalApiRequest('/api/bootstrap');
+          if (!cancelled && !liveResolvedRef.current && localRes.ok) {
+            const localJson = (await localRes.json()) as SalonBootstrapData;
+            setData((prev) => prev || localJson);
+            setLoading(false);
+          }
+        }
+      }, 2200);
+
+      // 3. Always refresh live from Render in background
+      await fetchBootstrapData();
+      clearTimeout(coldFallbackTimer);
+    };
+
+    void bootFast();
+    void loadOfflineDrafts();
+    return () => {
+      cancelled = true;
+    };
   }, [fetchBootstrapData, loadOfflineDrafts]);
 
   useEffect(() => {
@@ -263,6 +344,13 @@ export default function App() {
 
   // Reset seen notification caches cleanly whenever auth session or portal role changes
   const authScopeKey = `${role}:${ownerUnlocked}:${receptionUnlocked}:${staffUnlocked}:${loggedInStaffId || ''}:${data?.authRole || 'NONE'}`;
+
+  useEffect(() => {
+    if (!data?.authRole || data.authRole === 'NONE') return;
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      void ensureWebPushSubscribed({ promptIfDefault: false });
+    }
+  }, [data?.authRole, ownerUnlocked, receptionUnlocked, staffUnlocked]);
 
   // Instant Owner / Reception / Staff live notifications (fresh <= 2 min only; zero historical backlog flood!)
   useEffect(() => {
@@ -373,6 +461,25 @@ export default function App() {
     }
   }, [appFlavor, fetchBootstrapData, notify]);
 
+  const handleHandoverResetComplete = useCallback(async () => {
+    setAuthToken(null);
+    setOwnerUnlocked(false);
+    setReceptionUnlocked(false);
+    setStaffUnlocked(false);
+    setLoggedInStaffId(undefined);
+    setLoginPhone('');
+    setCustomerSessionName('');
+    localStorage.removeItem('sb_customer_phone');
+    localStorage.removeItem('sb_customer_name');
+    localStorage.removeItem('sb_booking_tokens');
+    localStorage.removeItem('sb_last_booking_id');
+    await clearCachedSalonState();
+    await fetchBootstrapData();
+    setRole('MALIK');
+    setShowLoginScreen(false);
+    notify('success', 'Fresh Reset Poora Hua — Ab Naye Malik Apna Setup Kar Sakte Hain', 'Client Handover Ready');
+  }, [fetchBootstrapData, notify]);
+
   const needsAuthGate =
     showLoginScreen ||
     Boolean(data?.needsOwnerSetup && (role !== 'CUSTOMER' || appFlavor === 'SHOP')) ||
@@ -386,23 +493,49 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F8F7FC] dark:bg-slate-950 text-[#141028] dark:text-slate-100">
-      {/* Toast Notification Banner */}
+      {/* Top Slide-Down Popup Notification Banner (All Portals) */}
       {toast && (
-        <div className="fixed bottom-20 md:bottom-5 right-4 left-4 md:left-auto md:max-w-md z-50 rounded-2xl border shadow-xl px-4 py-3 flex items-center justify-between gap-3 bg-[#141028] text-white border-purple-500/30">
-          <div className="flex items-center gap-2.5 text-xs sm:text-sm font-semibold">
-            <CheckCircle2
-              className={`w-4 h-4 shrink-0 ${
-                toast.type === 'success' ? 'text-emerald-400' : 'text-rose-400'
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed top-[max(0.75rem,env(safe-area-inset-top))] left-3 right-3 sm:left-auto sm:right-4 sm:w-[410px] z-[70] sb-slide-down rounded-2xl border shadow-2xl px-4 py-3 flex items-start justify-between gap-3 backdrop-blur-md ${
+            toast.type === 'success'
+              ? 'bg-[#141028]/95 text-white border-[#6C3BF5]/50 shadow-purple-900/30'
+              : 'bg-rose-950/95 text-white border-rose-500/50 shadow-rose-900/30'
+          }`}
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <div
+              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${
+                toast.type === 'success'
+                  ? 'bg-gradient-to-br from-[#6C3BF5] to-fuchsia-600 text-white shadow-md shadow-purple-500/30'
+                  : 'bg-rose-600 text-white'
               }`}
-            />
-            <span>{toast.message}</span>
+            >
+              {toast.type === 'success' ? (
+                <BellRing className="w-4 h-4 animate-pulse" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4" />
+              )}
+            </div>
+            <div className="min-w-0">
+              {toast.title && (
+                <div className="text-xs font-extrabold tracking-tight text-purple-200 truncate">
+                  {toast.title}
+                </div>
+              )}
+              <div className="text-xs sm:text-sm font-bold leading-snug text-white break-words">
+                {toast.message}
+              </div>
+            </div>
           </div>
           <button
             type="button"
             onClick={() => setToast(null)}
-            className="p-1 opacity-70 hover:opacity-100"
+            aria-label="Close notification"
+            className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white/80 shrink-0"
           >
-            <X className="w-4 h-4" />
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
@@ -412,7 +545,7 @@ export default function App() {
           <div className="text-center space-y-3">
             <div className="w-10 h-10 rounded-full border-3 border-[#6C3BF5] border-t-transparent animate-spin mx-auto" />
             <div className="text-sm font-bold text-slate-500">
-              Loading...
+              Opening Salon...
             </div>
           </div>
         </div>
@@ -434,7 +567,12 @@ export default function App() {
           onSuccess={async (selectedRole, enteredPhone, matchedStaffId, token, displayName) => {
             if (enteredPhone) setLoginPhone(enteredPhone);
             setAuthToken(token || null);
-            void requestNotificationPermission();
+            void requestNotificationPermission().then(() => {
+              void ensureWebPushSubscribed({
+                phone: enteredPhone,
+                promptIfDefault: false,
+              });
+            });
 
             if (selectedRole === 'MALIK') {
               setOwnerUnlocked(true);
@@ -516,6 +654,7 @@ export default function App() {
           onSwitchRole={handleSwitchRole}
           onOpenLogin={() => setShowLoginScreen(true)}
           onLogout={handleLogout}
+          onHandoverReset={handleHandoverResetComplete}
           onServerUrlUpdated={async () => {
             setPhoneOfflineModeState(isPhoneOfflineMode());
             await fetchBootstrapData();

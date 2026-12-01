@@ -1,3 +1,5 @@
+import { apiFetch } from './api';
+
 export interface AlertChimeOptions {
   repeatCount?: number;
   vibrate?: boolean;
@@ -156,3 +158,78 @@ export function sendNativeNotification(title: string, body: string, tag?: string
     }
   }
 }
+
+export type PushPermissionState = 'granted' | 'denied' | 'default' | 'unsupported';
+
+export function getNotificationPermissionState(): PushPermissionState {
+  if (
+    typeof window === 'undefined' ||
+    typeof Notification === 'undefined' ||
+    !('serviceWorker' in navigator) ||
+    !('PushManager' in window)
+  ) {
+    return 'unsupported';
+  }
+  return Notification.permission;
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; i += 1) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+export async function ensureWebPushSubscribed(opts: {
+  phone?: string;
+  promptIfDefault?: boolean;
+}): Promise<{ ok: boolean; permission: PushPermissionState }> {
+  const permBefore = getNotificationPermissionState();
+  if (permBefore === 'unsupported') {
+    return { ok: false, permission: 'unsupported' };
+  }
+
+  if (permBefore === 'default' && opts.promptIfDefault) {
+    await requestNotificationPermission();
+  }
+
+  const permAfter = getNotificationPermissionState();
+  if (permAfter !== 'granted') {
+    return { ok: false, permission: permAfter };
+  }
+
+  try {
+    const keyRes = await apiFetch('/api/push/public-key', { timeoutMs: 12000 });
+    if (!keyRes.ok) return { ok: false, permission: permAfter };
+    const { publicKey } = (await keyRes.json()) as { publicKey?: string };
+    if (!publicKey) return { ok: false, permission: permAfter };
+
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(publicKey),
+      });
+    }
+
+    const subJson = sub.toJSON();
+    const res = await apiFetch('/api/push/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        subscription: subJson,
+        phone: opts.phone,
+      }),
+    });
+    return { ok: res.ok, permission: permAfter };
+  } catch {
+    return { ok: false, permission: permAfter };
+  }
+}
+

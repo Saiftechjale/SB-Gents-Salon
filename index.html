@@ -16,9 +16,22 @@
     <meta name="apple-mobile-web-app-title" content="SB Salon" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="preconnect" href="https://sb-gents-salon.onrender.com" crossorigin />
+    <link rel="dns-prefetch" href="https://sb-gents-salon.onrender.com" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+    <script>
+      (function () {
+        try {
+          var host = location.hostname.toLowerCase();
+          if (host !== 'localhost' && host !== '127.0.0.1' && !host.endsWith('.onrender.com')) {
+            var base = localStorage.getItem('sb_api_base_url') || 'https://sb-gents-salon.onrender.com';
+            fetch(base.replace(/\/+$/, '') + '/api/health', { mode: 'no-cors', keepalive: true }).catch(function () {});
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body class="bg-[#F8F7FC] text-[#141028] dark:bg-slate-950 dark:text-slate-100 antialiased selection:bg-[#6C3BF5] selection:text-white">
     <div id="root"></div>

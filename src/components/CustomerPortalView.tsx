@@ -29,7 +29,14 @@ import type {
 } from '../types/salon';
 import { Language } from '../lib/i18n';
 import { apiFetch, addCustomerBookingToken } from '../lib/api';
-import { playAlertChime, requestNotificationPermission, sendNativeNotification } from '../lib/alerts';
+import {
+  ensureWebPushSubscribed,
+  getNotificationPermissionState,
+  playAlertChime,
+  requestNotificationPermission,
+  sendNativeNotification,
+  type PushPermissionState,
+} from '../lib/alerts';
 import {
   buildCustomerBookingToSalonText,
   buildCustomerReceiptRequestText,
@@ -73,7 +80,7 @@ interface CustomerPortalViewProps {
   initialName?: string;
   isCustomerApk?: boolean;
   onRefresh: () => Promise<void>;
-  notify: (type: 'success' | 'error', message: string) => void;
+  notify: (type: 'success' | 'error', message: string, title?: string) => void;
   onOpenLogin: () => void;
 }
 
@@ -181,6 +188,8 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
   const notifInitRef = useRef<boolean>(false);
   const submittingRef = useRef<boolean>(false);
   const [dismissedAlertIds, setDismissedAlertIds] = useState<string[]>([]);
+  const [pushPerm, setPushPerm] = useState<PushPermissionState>(() => getNotificationPermissionState());
+  const [enablingPush, setEnablingPush] = useState<boolean>(false);
 
   // Sync saved customer profile when phone matches DB
   const matchedCustomer = useMemo(() => {
@@ -652,6 +661,9 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
       }
       if (json.booking_token) {
         addCustomerBookingToken(json.booking_token);
+        void ensureWebPushSubscribed({ phone: cleanPhone, promptIfDefault: true }).then((r) => {
+          setPushPerm(r.permission);
+        });
       }
       const created = json.booking as Booking;
       setLastBookedId(created.id);
@@ -1766,6 +1778,36 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
                       : 'Time/Date badalne ya cancel hone par live alert yahan dikhega'}
                   </span>
                 </div>
+
+                {myTrackedBooking && pushPerm === 'default' && (
+                  <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 px-3 py-2 flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-amber-900 dark:text-amber-200 leading-tight">
+                      App band ho tab bhi baari aane ka popup alert paayein
+                    </span>
+                    <button
+                      type="button"
+                      disabled={enablingPush}
+                      onClick={async () => {
+                        setEnablingPush(true);
+                        try {
+                          const res = await ensureWebPushSubscribed({
+                            phone: myTrackedBooking.customer_phone || customerPhone,
+                            promptIfDefault: true,
+                          });
+                          setPushPerm(res.permission);
+                          if (res.ok) {
+                            notify('success', 'Ab app band hone par bhi live notification aayega!', 'Background Alerts ON');
+                          }
+                        } finally {
+                          setEnablingPush(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[#6C3BF5] text-white text-[11px] font-extrabold shrink-0"
+                    >
+                      {enablingPush ? '...' : 'Alerts ON'}
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Right Column on Desktop: Live Queue List + Quick WhatsApp / Cancel */}

@@ -103,3 +103,19 @@ export async function getCachedSalonState(): Promise<SalonBootstrapData | null> 
   }
   return null;
 }
+
+export async function clearCachedSalonState(): Promise<void> {
+  try {
+    const db = await getDB();
+    await db.delete('cached_state', 'latest_bootstrap');
+  } catch {
+    // Ignore IDB clear failure
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(FALLBACK_STATE_KEY);
+    }
+  } catch {
+    // Ignore localStorage failure
+  }
+}
